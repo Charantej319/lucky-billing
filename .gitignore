@@ -1,0 +1,14 @@
+node_modules
+dist
+dist-ssr
+.env
+.env.local
+.env.*.local
+*.local
+*.log
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+
+# TypeScript build artifacts
+*.tsbuildinfo

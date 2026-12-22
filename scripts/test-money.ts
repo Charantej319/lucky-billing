@@ -1,0 +1,98 @@
+import assert from 'node:assert/strict';
+import {
+  amountInWordsINR,
+  calculateInvoice,
+  calculateLine,
+  formatINR,
+  parseRupeesToPaise,
+} from '../src/lib/money.ts';
+
+// 1. Parsing & formatting
+assert.equal(parseRupeesToPaise('68000'), 6800000);
+assert.equal(parseRupeesToPaise('68,000.50'), 6800050);
+assert.equal(parseRupeesToPaise('0.01'), 1);
+assert.equal(formatINR(123456750), '₹12,34,567.50');
+assert.equal(formatINR(6800000, { showDecimals: false }), '₹68,000');
+
+// 2. EXACT Prompt 4 test case: 68000 at 5% intra-state (Telangana)
+// Expected: taxable 64761.90, CGST 1619.05, SGST 1619.05
+const p4 = calculateLine(
+  { qty: 1, unit_price_incl_paise: 6800000, discount_paise: 0, gst_rate_bps: 500 },
+  'intra',
+);
+assert.equal(p4.line_total_incl_paise, 6800000);
+assert.equal(p4.taxable_paise, 6476190); // 64761.90
+assert.equal(p4.tax_total_paise, 323810); // 3238.10
+assert.equal(p4.cgst_paise, 161905); // 1619.05
+assert.equal(p4.sgst_paise, 161905); // 1619.05
+assert.equal(p4.igst_paise, 0);
+
+// 3. Inter-state (e.g. Andhra Pradesh) 68000 at 5%
+const p4Inter = calculateLine(
+  { qty: 1, unit_price_incl_paise: 6800000, discount_paise: 0, gst_rate_bps: 500 },
+  'inter',
+);
+assert.equal(p4Inter.taxable_paise, 6476190);
+assert.equal(p4Inter.cgst_paise, 0);
+assert.equal(p4Inter.sgst_paise, 0);
+assert.equal(p4Inter.igst_paise, 323810);
+
+// 4. Multi-vehicle with discount & part payment balance
+const multi = calculateInvoice(
+  [
+    { qty: 2, unit_price_incl_paise: 6800000, discount_paise: 400000, gst_rate_bps: 500 },
+    { qty: 1, unit_price_incl_paise: 500000, discount_paise: 0, gst_rate_bps: 1800 },
+  ],
+  'intra',
+  10000000, // ₹1,00,000 paid
+);
+assert.equal(multi.error, null);
+assert.equal(multi.items_gross_paise, 14100000);
+assert.equal(multi.items_discount_paise, 400000);
+assert.equal(multi.grand_total_paise, 13700000); // ₹1,37,000
+assert.equal(multi.amount_paid_paise, 10000000);
+assert.equal(multi.balance_due_paise, 3700000); // ₹37,000 balance due
+assert.equal(multi.taxable_total_paise + multi.tax_total_paise, multi.grand_total_paise);
+assert.equal(multi.cgst_total_paise + multi.sgst_total_paise, multi.tax_total_paise);
+
+// 5. All supported GST rates (0%, 5%, 12%, 18%, 28%)
+for (const bps of [0, 500, 1200, 1800, 2800]) {
+  const res = calculateLine(
+    { qty: 1, unit_price_incl_paise: 100000, discount_paise: 0, gst_rate_bps: bps },
+    'intra',
+  );
+  assert.equal(res.taxable_paise + res.tax_total_paise, 100000);
+  assert.equal(res.cgst_paise + res.sgst_paise, res.tax_total_paise);
+  if (bps === 0) assert.equal(res.tax_total_paise, 0);
+}
+
+// 6. Odd-paisa tax rounding: CGST = round(tax/2), SGST = tax - CGST
+const odd = calculateLine(
+  { qty: 1, unit_price_incl_paise: 10001, discount_paise: 0, gst_rate_bps: 1800 },
+  'intra',
+);
+assert.equal(odd.cgst_paise + odd.sgst_paise, odd.tax_total_paise);
+assert.equal(odd.taxable_paise + odd.tax_total_paise, 10001);
+
+// 7. Discount exceeding gross triggers error
+const over = calculateInvoice(
+  [{ qty: 1, unit_price_incl_paise: 10000, discount_paise: 12000, gst_rate_bps: 500 }],
+  'intra',
+  0,
+);
+assert.ok(over.error);
+
+// 8. Overpayment clamps balance due to 0
+const overpaid = calculateInvoice(
+  [{ qty: 1, unit_price_incl_paise: 500000, discount_paise: 0, gst_rate_bps: 500 }],
+  'intra',
+  600000,
+);
+assert.equal(overpaid.balance_due_paise, 0);
+
+// 9. Indian words (lakh / crore)
+assert.equal(amountInWordsINR(6800000), 'Rupees Sixty Eight Thousand Only');
+assert.equal(amountInWordsINR(13700000), 'Rupees One Lakh Thirty Seven Thousand Only');
+assert.equal(amountInWordsINR(1250000000), 'Rupees One Crore Twenty Five Lakh Only');
+
+console.log('All money, GST, and balance tests passed!');

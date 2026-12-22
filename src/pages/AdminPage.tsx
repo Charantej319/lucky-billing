@@ -1,0 +1,1090 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import {
+  BatteryCharging,
+  Building2,
+  Check,
+  DatabaseBackup,
+  Download,
+  Edit3,
+  History,
+  Palette,
+  Plus,
+  Scooter,
+  ShieldCheck,
+  Tag,
+  Upload,
+  Users,
+  X,
+} from 'lucide-react';
+import { supabase } from '../lib/supabase';
+import { useAuth } from '../context/AuthContext';
+import { formatGstBps, formatINR, todayISODate } from '../lib/money';
+import {
+  GST_RATE_OPTIONS,
+  type AuditLogEntry,
+  type BatteryType,
+  type Colour,
+  type Company,
+  type ModelVariant,
+  type Profile,
+  type UserCompany,
+  type VehicleModel,
+} from '../types/database';
+import { MoneyInput } from '../components/MoneyInput';
+import { BrandLogo } from '../components/BrandLogo';
+
+type AdminTab =
+  | 'models'
+  | 'variants'
+  | 'batteries'
+  | 'colours'
+  | 'companies'
+  | 'employees'
+  | 'audit'
+  | 'backup';
+
+export function AdminPage() {
+  const { isAdmin, refreshAccount } = useAuth();
+  const [tab, setTab] = useState<AdminTab>('models');
+
+  if (!isAdmin) {
+    return (
+      <div className="rounded-2xl border border-red-200 bg-red-50 p-6 text-center text-red-800">
+        <p className="font-bold">Admin access required.</p>
+        <p className="mt-1 text-sm">Only the admin account can open settings.</p>
+      </div>
+    );
+  }
+
+  const tabs: Array<{ id: AdminTab; label: string; icon: typeof Scooter }> = [
+    { id: 'models', label: 'Models', icon: Scooter },
+    { id: 'variants', label: 'Variants & Prices', icon: Tag },
+    { id: 'batteries', label: 'Batteries', icon: BatteryCharging },
+    { id: 'colours', label: 'Colours', icon: Palette },
+    { id: 'companies', label: 'Companies', icon: Building2 },
+    { id: 'employees', label: 'Employees', icon: Users },
+    { id: 'audit', label: 'Audit Log', icon: History },
+    { id: 'backup', label: 'Backup', icon: DatabaseBackup },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h1 className="flex items-center gap-2 text-xl font-extrabold text-[#101020] sm:text-2xl">
+          <ShieldCheck className="h-6 w-6 text-[#00A070]" />
+          Admin Panel
+        </h1>
+        <p className="text-xs text-slate-600 sm:text-sm">
+          Manage models, prices (all <strong>include GST</strong>), employees, companies, audit log &amp; backups.
+        </p>
+      </div>
+
+      <div className="flex flex-wrap gap-1.5 pb-1">
+        {tabs.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setTab(id)}
+            className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition-colors sm:text-sm ${
+              tab === id
+                ? 'bg-[#101020] text-white shadow-xs'
+                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+            }`}
+          >
+            <Icon className="h-4 w-4" />
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'models' && <ModelsTab />}
+      {tab === 'variants' && <VariantsTab />}
+      {tab === 'batteries' && <BatteriesTab />}
+      {tab === 'colours' && <ColoursTab />}
+      {tab === 'companies' && <CompaniesTab onUpdated={refreshAccount} />}
+      {tab === 'employees' && <EmployeesTab />}
+      {tab === 'audit' && <AuditLogTab />}
+      {tab === 'backup' && <BackupTab onBackupDone={refreshAccount} />}
+    </div>
+  );
+}
+
+function StatusBanner({ msg }: { msg: { type: 'ok' | 'err'; text: string } | null }) {
+  if (!msg) return null;
+  return (
+    <div
+      className={`rounded-xl border px-3.5 py-2.5 text-sm font-medium ${
+        msg.type === 'ok'
+          ? 'border-[#00A070]/40 bg-[#E6F6F0] text-[#007050]'
+          : 'border-red-200 bg-red-50 text-red-800'
+      }`}
+    >
+      {msg.text}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 1. VEHICLE MODELS
+ * ============================================================================ */
+
+function ModelsTab() {
+  const [models, setModels] = useState<VehicleModel[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [form, setForm] = useState<Partial<VehicleModel> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const { data, error } = await supabase.from('vehicle_models').select('*').order('name');
+    if (error) setMsg({ type: 'err', text: error.message });
+    else setModels((data as VehicleModel[]) ?? []);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form?.name?.trim()) return;
+    setSaving(true);
+    setMsg(null);
+    const payload = {
+      name: form.name.trim(),
+      old_name: (form.old_name ?? '').trim(),
+      hsn_code: (form.hsn_code ?? '8711').trim() || '8711',
+      gst_rate_bps: form.gst_rate_bps ?? 500,
+      mileage: (form.mileage ?? '').trim(),
+      battery_warranty_months: Math.max(0, Math.trunc(form.battery_warranty_months ?? 12)),
+      charger_warranty_months: Math.max(0, Math.trunc(form.charger_warranty_months ?? 12)),
+      is_active: form.is_active ?? true,
+    };
+    const res = form.id
+      ? await supabase.from('vehicle_models').update(payload).eq('id', form.id)
+      : await supabase.from('vehicle_models').insert(payload);
+    setSaving(false);
+    if (res.error) setMsg({ type: 'err', text: res.error.message });
+    else {
+      setMsg({ type: 'ok', text: form.id ? 'Model updated. Saved bills keep their original snapshots.' : 'Model added.' });
+      setForm(null);
+      await load();
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-4">
+        <div>
+          <h2 className="text-base font-extrabold text-[#101020]">Vehicle Models</h2>
+          <p className="text-xs text-slate-600">Configure HSN, GST %, and battery/charger warranties (months) per model.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            setForm({
+              name: '',
+              old_name: '',
+              hsn_code: '8711',
+              gst_rate_bps: 500,
+              mileage: '',
+              battery_warranty_months: 12,
+              charger_warranty_months: 12,
+              is_active: true,
+            })
+          }
+          className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#007050] sm:text-sm"
+        >
+          <Plus className="h-4 w-4" /> Add Model
+        </button>
+      </div>
+
+      <StatusBanner msg={msg} />
+
+      {form && (
+        <form onSubmit={(e) => void handleSave(e)} className="rounded-2xl border-2 border-[#00A070] bg-white p-4 shadow-sm">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="font-extrabold text-[#101020]">{form.id ? 'Edit Model' : 'New Model'}</h3>
+            <button type="button" onClick={() => setForm(null)} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Model Name *</label>
+              <input required value={form.name ?? ''} onChange={(e) => setForm({ ...form, name: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Old Name (optional)</label>
+              <input value={form.old_name ?? ''} onChange={(e) => setForm({ ...form, old_name: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">HSN Code</label>
+              <input value={form.hsn_code ?? '8711'} onChange={(e) => setForm({ ...form, hsn_code: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">GST %</label>
+              <select value={form.gst_rate_bps ?? 500} onChange={(e) => setForm({ ...form, gst_rate_bps: Number(e.target.value) })} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold">
+                {GST_RATE_OPTIONS.map((o) => <option key={o.bps} value={o.bps}>{o.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Mileage</label>
+              <input value={form.mileage ?? ''} onChange={(e) => setForm({ ...form, mileage: e.target.value })} placeholder="e.g. 80 km/charge" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Battery Warranty (months)</label>
+              <input type="number" min={0} value={form.battery_warranty_months ?? 0} onChange={(e) => setForm({ ...form, battery_warranty_months: Number(e.target.value) })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Charger Warranty (months)</label>
+              <input type="number" min={0} value={form.charger_warranty_months ?? 0} onChange={(e) => setForm({ ...form, charger_warranty_months: Number(e.target.value) })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums" />
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-sm font-semibold">
+              <input type="checkbox" checked={form.is_active ?? true} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} className="h-4 w-4 accent-[#00A070]" />
+              Active
+            </label>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setForm(null)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
+              <button type="submit" disabled={saving} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-4 py-2 text-sm font-bold text-white hover:bg-[#007050]">
+                <Check className="h-4 w-4" /> {saving ? 'Saving…' : 'Save Model'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {loading ? (
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">Loading models…</div>
+      ) : (
+        <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+          <table className="w-full min-w-[640px] text-left text-sm">
+            <thead className="border-b border-slate-200 bg-slate-50 text-xs font-bold uppercase text-slate-600">
+              <tr>
+                <th className="px-4 py-3">Model</th>
+                <th className="px-3 py-3">Old Name</th>
+                <th className="px-3 py-3">HSN</th>
+                <th className="px-3 py-3">GST</th>
+                <th className="px-3 py-3">Mileage</th>
+                <th className="px-3 py-3">Battery War.</th>
+                <th className="px-3 py-3">Charger War.</th>
+                <th className="px-3 py-3 text-center">Status</th>
+                <th className="px-3 py-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {models.map((m) => (
+                <tr key={m.id} className={m.is_active ? '' : 'opacity-60'}>
+                  <td className="px-4 py-2.5 font-bold text-[#101020]">{m.name}</td>
+                  <td className="px-3 py-2.5 text-xs text-slate-600">{m.old_name || '—'}</td>
+                  <td className="px-3 py-2.5 font-mono text-xs">{m.hsn_code}</td>
+                  <td className="px-3 py-2.5 text-xs font-bold">{formatGstBps(m.gst_rate_bps)}</td>
+                  <td className="px-3 py-2.5 text-xs font-medium text-slate-700">{m.mileage || '—'}</td>
+                  <td className="px-3 py-2.5 text-xs">{m.battery_warranty_months} mo</td>
+                  <td className="px-3 py-2.5 text-xs">{m.charger_warranty_months} mo</td>
+                  <td className="px-3 py-2.5 text-center">
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${m.is_active ? 'bg-[#E6F6F0] text-[#007050]' : 'bg-slate-200 text-slate-600'}`}>
+                      {m.is_active ? 'Active' : 'Inactive'}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2.5 text-right">
+                    <button type="button" onClick={() => setForm(m)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">
+                      <Edit3 className="h-3.5 w-3.5" /> Edit
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 2. VARIANTS & PRICES (Model + Battery + Range, tax-inclusive Retail & Dealer)
+ * ============================================================================ */
+
+function VariantsTab() {
+  const [models, setModels] = useState<VehicleModel[]>([]);
+  const [batteries, setBatteries] = useState<BatteryType[]>([]);
+  const [variants, setVariants] = useState<ModelVariant[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [form, setForm] = useState<Partial<ModelVariant> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const [mRes, bRes, vRes] = await Promise.all([
+      supabase.from('vehicle_models').select('*').order('name'),
+      supabase.from('battery_types').select('*').order('name'),
+      supabase.from('model_variants').select('*').order('range_label'),
+    ]);
+    if (!mRes.error) setModels((mRes.data as VehicleModel[]) ?? []);
+    if (!bRes.error) setBatteries((bRes.data as BatteryType[]) ?? []);
+    if (vRes.error) setMsg({ type: 'err', text: vRes.error.message });
+    else setVariants((vRes.data as ModelVariant[]) ?? []);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const modelName = (id: string) => models.find((m) => m.id === id)?.name ?? '—';
+  const batteryName = (id: string) => batteries.find((b) => b.id === id)?.name ?? '—';
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form?.model_id || !form?.battery_type_id || !form?.range_label?.trim()) {
+      setMsg({ type: 'err', text: 'Select model, battery type, and enter range label.' });
+      return;
+    }
+    setSaving(true);
+    setMsg(null);
+    const payload = {
+      model_id: form.model_id,
+      battery_type_id: form.battery_type_id,
+      range_label: form.range_label.trim(),
+      retail_price_paise: form.retail_price_paise ?? 0,
+      dealer_price_paise: form.dealer_price_paise ?? 0,
+      is_active: form.is_active ?? true,
+    };
+    const res = form.id
+      ? await supabase.from('model_variants').update(payload).eq('id', form.id)
+      : await supabase.from('model_variants').insert(payload);
+    setSaving(false);
+    if (res.error) setMsg({ type: 'err', text: res.error.message });
+    else {
+      setMsg({ type: 'ok', text: 'Variant saved. Prices include GST; old bills remain unchanged.' });
+      setForm(null);
+      await load();
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-4">
+        <div>
+          <h2 className="text-base font-extrabold text-[#101020]">Variants &amp; Prices</h2>
+          <p className="text-xs text-slate-600">Model + Battery + Range. All prices entered <strong>INCLUDE GST</strong>.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            setForm({
+              model_id: models[0]?.id ?? '',
+              battery_type_id: batteries[0]?.id ?? '',
+              range_label: '',
+              retail_price_paise: 0,
+              dealer_price_paise: 0,
+              is_active: true,
+            })
+          }
+          className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#007050] sm:text-sm"
+        >
+          <Plus className="h-4 w-4" /> Add Variant
+        </button>
+      </div>
+
+      <StatusBanner msg={msg} />
+
+      {form && (
+        <form onSubmit={(e) => void handleSave(e)} className="rounded-2xl border-2 border-[#00A070] bg-white p-4 shadow-sm">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="font-extrabold text-[#101020]">{form.id ? 'Edit Variant' : 'New Variant'}</h3>
+            <button type="button" onClick={() => setForm(null)} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Model *</label>
+              <select required value={form.model_id ?? ''} onChange={(e) => setForm({ ...form, model_id: e.target.value })} className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
+                <option value="">Select model…</option>
+                {models.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Battery Type *</label>
+              <select required value={form.battery_type_id ?? ''} onChange={(e) => setForm({ ...form, battery_type_id: e.target.value })} className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
+                <option value="">Select battery…</option>
+                {batteries.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Range Label *</label>
+              <input required value={form.range_label ?? ''} onChange={(e) => setForm({ ...form, range_label: e.target.value })} placeholder="e.g. 80 km" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-[#007050]">Retail Price (incl. GST)</label>
+              <MoneyInput valuePaise={form.retail_price_paise ?? 0} onChangePaise={(p) => setForm({ ...form, retail_price_paise: p })} />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-[#006AA8]">Dealer Price (incl. GST)</label>
+              <MoneyInput valuePaise={form.dealer_price_paise ?? 0} onChangePaise={(p) => setForm({ ...form, dealer_price_paise: p })} />
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-sm font-semibold">
+              <input type="checkbox" checked={form.is_active ?? true} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} className="h-4 w-4 accent-[#00A070]" />
+              Active
+            </label>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setForm(null)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
+              <button type="submit" disabled={saving} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-4 py-2 text-sm font-bold text-white hover:bg-[#007050]">
+                <Check className="h-4 w-4" /> {saving ? 'Saving…' : 'Save Variant'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {loading ? (
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">Loading variants…</div>
+      ) : variants.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-600">
+          No variants added yet. Click &ldquo;Add Variant&rdquo; to set battery/range combinations and prices for your models.
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+          <table className="w-full min-w-[640px] text-left text-sm">
+            <thead className="border-b border-slate-200 bg-slate-50 text-xs font-bold uppercase text-slate-600">
+              <tr>
+                <th className="px-4 py-3">Model</th>
+                <th className="px-3 py-3">Battery</th>
+                <th className="px-3 py-3">Range</th>
+                <th className="px-3 py-3 text-right">Retail (incl.)</th>
+                <th className="px-3 py-3 text-right">Dealer (incl.)</th>
+                <th className="px-3 py-3 text-center">Status</th>
+                <th className="px-3 py-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {variants.map((v) => (
+                <tr key={v.id} className={v.is_active ? '' : 'opacity-60'}>
+                  <td className="px-4 py-2.5 font-bold text-[#101020]">{modelName(v.model_id)}</td>
+                  <td className="px-3 py-2.5 text-xs">{batteryName(v.battery_type_id)}</td>
+                  <td className="px-3 py-2.5 text-xs font-semibold">{v.range_label}</td>
+                  <td className="px-3 py-2.5 text-right font-bold text-[#007050] tabular-nums">{formatINR(v.retail_price_paise, { showDecimals: false })}</td>
+                  <td className="px-3 py-2.5 text-right font-bold text-[#006AA8] tabular-nums">{formatINR(v.dealer_price_paise, { showDecimals: false })}</td>
+                  <td className="px-3 py-2.5 text-center">
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${v.is_active ? 'bg-[#E6F6F0] text-[#007050]' : 'bg-slate-200 text-slate-600'}`}>
+                      {v.is_active ? 'Active' : 'Inactive'}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2.5 text-right">
+                    <button type="button" onClick={() => setForm(v)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">
+                      <Edit3 className="h-3.5 w-3.5" /> Edit
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 3. BATTERY TYPES
+ * ============================================================================ */
+
+function BatteriesTab() {
+  const [rows, setRows] = useState<BatteryType[]>([]);
+  const [form, setForm] = useState<Partial<BatteryType> | null>(null);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    const { data, error } = await supabase.from('battery_types').select('*').order('name');
+    if (error) setMsg({ type: 'err', text: error.message });
+    else setRows((data as BatteryType[]) ?? []);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form?.name?.trim()) return;
+    const payload = {
+      name: form.name.trim(),
+      description: (form.description ?? '').trim(),
+      is_active: form.is_active ?? true,
+    };
+    const res = form.id
+      ? await supabase.from('battery_types').update(payload).eq('id', form.id)
+      : await supabase.from('battery_types').insert(payload);
+    if (res.error) setMsg({ type: 'err', text: res.error.message });
+    else {
+      setMsg({ type: 'ok', text: 'Battery type saved.' });
+      setForm(null);
+      await load();
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4">
+        <h2 className="text-base font-extrabold text-[#101020]">Battery Types</h2>
+        <button type="button" onClick={() => setForm({ name: '', description: '', is_active: true })} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white sm:text-sm">
+          <Plus className="h-4 w-4" /> Add Battery
+        </button>
+      </div>
+      <StatusBanner msg={msg} />
+      {form && (
+        <form onSubmit={(e) => void handleSave(e)} className="grid grid-cols-1 gap-3 rounded-2xl border-2 border-[#00A070] bg-white p-4 sm:grid-cols-3">
+          <input required placeholder="Name (e.g. LFP 60V 30Ah)" value={form.name ?? ''} onChange={(e) => setForm({ ...form, name: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+          <input placeholder="Description (optional)" value={form.description ?? ''} onChange={(e) => setForm({ ...form, description: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+          <div className="flex items-center justify-between gap-2">
+            <label className="flex items-center gap-1.5 text-sm font-semibold">
+              <input type="checkbox" checked={form.is_active ?? true} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} className="h-4 w-4 accent-[#00A070]" />
+              Active
+            </label>
+            <div className="flex gap-1.5">
+              <button type="button" onClick={() => setForm(null)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold">Cancel</button>
+              <button type="submit" className="rounded-lg bg-[#00A070] px-3 py-1.5 text-xs font-bold text-white">Save</button>
+            </div>
+          </div>
+        </form>
+      )}
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {rows.map((r) => (
+          <div key={r.id} className={`flex items-center justify-between rounded-xl border border-slate-200 bg-white p-3.5 ${r.is_active ? '' : 'opacity-60'}`}>
+            <div>
+              <div className="font-bold text-[#101020]">{r.name}</div>
+              {r.description && <div className="text-xs text-slate-500">{r.description}</div>}
+            </div>
+            <button type="button" onClick={() => setForm(r)} className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">Edit</button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 4. COLOURS
+ * ============================================================================ */
+
+function ColoursTab() {
+  const [rows, setRows] = useState<Colour[]>([]);
+  const [form, setForm] = useState<Partial<Colour> | null>(null);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    const { data, error } = await supabase.from('colours').select('*').order('name');
+    if (error) setMsg({ type: 'err', text: error.message });
+    else setRows((data as Colour[]) ?? []);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form?.name?.trim()) return;
+    const payload = {
+      name: form.name.trim(),
+      hex_code: (form.hex_code ?? '').trim(),
+      is_active: form.is_active ?? true,
+    };
+    const res = form.id
+      ? await supabase.from('colours').update(payload).eq('id', form.id)
+      : await supabase.from('colours').insert(payload);
+    if (res.error) setMsg({ type: 'err', text: res.error.message });
+    else {
+      setMsg({ type: 'ok', text: 'Colour saved.' });
+      setForm(null);
+      await load();
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4">
+        <h2 className="text-base font-extrabold text-[#101020]">Colours</h2>
+        <button type="button" onClick={() => setForm({ name: '', hex_code: '#00A070', is_active: true })} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white sm:text-sm">
+          <Plus className="h-4 w-4" /> Add Colour
+        </button>
+      </div>
+      <StatusBanner msg={msg} />
+      {form && (
+        <form onSubmit={(e) => void handleSave(e)} className="flex flex-wrap items-center gap-3 rounded-2xl border-2 border-[#00A070] bg-white p-4">
+          <input required placeholder="Colour name" value={form.name ?? ''} onChange={(e) => setForm({ ...form, name: e.target.value })} className="min-w-[160px] flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+          <input type="color" value={form.hex_code || '#00A070'} onChange={(e) => setForm({ ...form, hex_code: e.target.value })} className="h-9 w-12 cursor-pointer rounded border border-slate-300" />
+          <label className="flex items-center gap-1.5 text-sm font-semibold">
+            <input type="checkbox" checked={form.is_active ?? true} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} className="h-4 w-4 accent-[#00A070]" />
+            Active
+          </label>
+          <button type="button" onClick={() => setForm(null)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold">Cancel</button>
+          <button type="submit" className="rounded-lg bg-[#00A070] px-3 py-1.5 text-xs font-bold text-white">Save</button>
+        </form>
+      )}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
+        {rows.map((r) => (
+          <div key={r.id} className={`flex items-center justify-between rounded-xl border border-slate-200 bg-white p-3 ${r.is_active ? '' : 'opacity-60'}`}>
+            <div className="flex items-center gap-2">
+              <span className="h-5 w-5 rounded-full border border-slate-300" style={{ backgroundColor: r.hex_code || '#e2e8f0' }} />
+              <span className="text-sm font-bold text-[#101020]">{r.name}</span>
+            </div>
+            <button type="button" onClick={() => setForm(r)} className="rounded-lg border border-slate-200 px-2 py-1 text-xs font-semibold hover:bg-slate-100">Edit</button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 5. COMPANIES
+ * ============================================================================ */
+
+async function compressQrFileToDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith('image/')) {
+    throw new Error('Please choose an image file (PNG, JPG, or WebP).');
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Could not read the selected image.'));
+      el.src = objectUrl;
+    });
+    const maxDim = 420;
+    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas unavailable.');
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    return canvas.toDataURL('image/png');
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function CompaniesTab({ onUpdated }: { onUpdated: () => Promise<void> }) {
+  const [companies, setCompanies] = useState<Company[]>([]);
+  const [editing, setEditing] = useState<Company | null>(null);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    const { data } = await supabase.from('companies').select('*').order('invoice_prefix');
+    setCompanies((data as Company[]) ?? []);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleQrUpload = async (file: File | undefined) => {
+    if (!file || !editing) return;
+    setMsg(null);
+    try {
+      const dataUrl = await compressQrFileToDataUrl(file);
+      setEditing({ ...editing, upi_qr_url: dataUrl });
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message });
+    }
+  };
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editing) return;
+    setSaving(true);
+    const { error } = await supabase
+      .from('companies')
+      .update({
+        address_line: editing.address_line.trim(),
+        city: editing.city.trim(),
+        pincode: editing.pincode.trim(),
+        phone: editing.phone.trim(),
+        email: editing.email.trim(),
+        bank_name: editing.bank_name.trim(),
+        bank_account_no: editing.bank_account_no.trim(),
+        bank_ifsc: editing.bank_ifsc.trim().toUpperCase(),
+        bank_branch: editing.bank_branch.trim(),
+        upi_id: editing.upi_id.trim(),
+        upi_qr_url: editing.upi_qr_url ?? '',
+        default_terms: editing.default_terms,
+      })
+      .eq('id', editing.id);
+    setSaving(false);
+    if (error) setMsg({ type: 'err', text: error.message });
+    else {
+      setMsg({ type: 'ok', text: `Updated ${editing.name}. Saved bills keep their original snapshots.` });
+      setEditing(null);
+      await load();
+      await onUpdated();
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <StatusBanner msg={msg} />
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {companies.map((c) => (
+          <div key={c.id} className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <BrandLogo mode={c.logo_mode} companyName={c.name} size="md" />
+                <div>
+                  <h3 className="font-extrabold text-[#101020]">{c.name}</h3>
+                  <p className="text-xs text-slate-600">{c.address_line}, {c.city} {c.pincode}</p>
+                  <p className="font-mono text-xs font-bold">GSTIN: {c.gstin} · {c.invoice_prefix}</p>
+                </div>
+              </div>
+              <button type="button" onClick={() => setEditing({ ...c })} className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-bold hover:bg-slate-100">Edit</button>
+            </div>
+            <div className="mt-3 flex items-center gap-3 border-t border-slate-100 pt-3 text-xs">
+              {c.upi_qr_url ? (
+                <img src={c.upi_qr_url} alt={`${c.name} UPI QR`} className="h-14 w-14 rounded-lg border border-slate-200 object-contain p-0.5 bg-white" />
+              ) : (
+                <div className="flex h-14 w-14 items-center justify-center rounded-lg border border-dashed border-slate-300 text-[10px] font-semibold text-slate-400">
+                  No QR
+                </div>
+              )}
+              <div>
+                <div className="font-bold text-[#101020]">UPI QR Code</div>
+                <div className="text-slate-500">
+                  {c.upi_id || 'No UPI ID set'} · {c.upi_qr_url ? 'Uploaded (shown on bills & PDF)' : 'Click Edit to upload'}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {editing && (
+        <form onSubmit={(e) => void handleSave(e)} className="rounded-2xl border-2 border-[#101020] bg-white p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="font-extrabold text-[#101020]">Edit {editing.name}</h3>
+            <button type="button" onClick={() => setEditing(null)} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div><label className="mb-1 block text-xs font-bold">Address Line</label><input value={editing.address_line} onChange={(e) => setEditing({ ...editing, address_line: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">City</label><input value={editing.city} onChange={(e) => setEditing({ ...editing, city: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">Pincode</label><input value={editing.pincode} onChange={(e) => setEditing({ ...editing, pincode: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">Phone</label><input value={editing.phone} onChange={(e) => setEditing({ ...editing, phone: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">Email</label><input value={editing.email} onChange={(e) => setEditing({ ...editing, email: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">UPI ID</label><input value={editing.upi_id} onChange={(e) => setEditing({ ...editing, upi_id: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">Bank Name</label><input value={editing.bank_name} onChange={(e) => setEditing({ ...editing, bank_name: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">Account No.</label><input value={editing.bank_account_no} onChange={(e) => setEditing({ ...editing, bank_account_no: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm" /></div>
+            <div><label className="mb-1 block text-xs font-bold">IFSC</label><input value={editing.bank_ifsc} onChange={(e) => setEditing({ ...editing, bank_ifsc: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm uppercase" /></div>
+            <div className="sm:col-span-2 lg:col-span-3"><label className="mb-1 block text-xs font-bold">Bank Branch</label><input value={editing.bank_branch} onChange={(e) => setEditing({ ...editing, bank_branch: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+            <div className="sm:col-span-2 lg:col-span-3">
+              <label className="mb-1 block text-xs font-bold">UPI QR Code (separate per company)</label>
+              <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                {editing.upi_qr_url ? (
+                  <img
+                    src={editing.upi_qr_url}
+                    alt={`${editing.name} UPI QR preview`}
+                    className="h-28 w-28 rounded-lg border border-slate-300 bg-white object-contain p-1"
+                  />
+                ) : (
+                  <div className="flex h-28 w-28 items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white text-xs text-slate-400">
+                    No QR code
+                  </div>
+                )}
+                <div className="space-y-2 text-xs">
+                  <div className="flex flex-wrap gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#1090D0] px-3 py-2 font-bold text-white hover:bg-[#006AA8]">
+                      <Upload className="h-3.5 w-3.5" />
+                      {editing.upi_qr_url ? 'Replace QR Image' : 'Upload QR Image'}
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          void handleQrUpload(e.target.files?.[0]);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    {editing.upi_qr_url && (
+                      <button
+                        type="button"
+                        onClick={() => setEditing({ ...editing, upi_qr_url: '' })}
+                        className="rounded-lg border border-red-200 bg-white px-3 py-2 font-semibold text-red-700 hover:bg-red-50"
+                      >
+                        Remove QR
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-slate-600">
+                    Upload the PhonePe / GPay / Paytm QR image for <strong>{editing.name}</strong>. Automatically resized for fast printing on invoices &amp; PDFs.
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div className="sm:col-span-2 lg:col-span-3"><label className="mb-1 block text-xs font-bold">Terms &amp; Conditions (prefilled on new bills)</label><textarea rows={5} value={editing.default_terms} onChange={(e) => setEditing({ ...editing, default_terms: e.target.value })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" /></div>
+          </div>
+          <div className="mt-4 flex justify-end gap-2">
+            <button type="button" onClick={() => setEditing(null)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
+            <button type="submit" disabled={saving} className="rounded-xl bg-[#00A070] px-5 py-2 text-sm font-bold text-white">{saving ? 'Saving…' : 'Save Defaults'}</button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 6. EMPLOYEES
+ * ============================================================================ */
+
+function EmployeesTab() {
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [companies, setCompanies] = useState<Company[]>([]);
+  const [assignments, setAssignments] = useState<UserCompany[]>([]);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    const [p, c, a] = await Promise.all([
+      supabase.from('profiles').select('*').order('role').order('email'),
+      supabase.from('companies').select('*').order('invoice_prefix'),
+      supabase.from('user_companies').select('user_id, company_id'),
+    ]);
+    setProfiles((p.data as Profile[]) ?? []);
+    setCompanies((c.data as Company[]) ?? []);
+    setAssignments((a.data as UserCompany[]) ?? []);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const has = (uid: string, cid: string) => assignments.some((a) => a.user_id === uid && a.company_id === cid);
+
+  const toggleAssign = async (uid: string, cid: string) => {
+    const res = has(uid, cid)
+      ? await supabase.from('user_companies').delete().eq('user_id', uid).eq('company_id', cid)
+      : await supabase.from('user_companies').insert({ user_id: uid, company_id: cid });
+    if (res.error) setMsg({ type: 'err', text: res.error.message });
+    else await load();
+  };
+
+  const toggleActive = async (p: Profile) => {
+    const { error } = await supabase.from('profiles').update({ is_active: !p.is_active }).eq('id', p.id);
+    if (error) setMsg({ type: 'err', text: error.message });
+    else await load();
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-xl border border-[#1090D0]/40 bg-[#E6F4FC] px-4 py-3 text-xs text-[#101020]">
+        Add new employees in <strong>Supabase Dashboard → Authentication → Users → Add user</strong> (check <em>Auto Confirm User</em>). They appear below so you can assign company access.
+      </div>
+      <StatusBanner msg={msg} />
+      <div className="space-y-2.5">
+        {profiles.map((p) => (
+          <div key={p.id} className={`flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between ${p.is_active ? '' : 'opacity-65'}`}>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="font-extrabold text-[#101020]">{p.full_name || p.email}</span>
+                <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${p.role === 'admin' ? 'bg-[#FEF7E0] border border-[#F0B010]' : 'bg-slate-100 text-slate-700'}`}>{p.role}</span>
+                {!p.is_active && <span className="rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-800">Inactive</span>}
+              </div>
+              <p className="text-xs text-slate-500">{p.email}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {p.role === 'admin' ? (
+                <span className="rounded-lg bg-[#E6F6F0] px-3 py-1.5 text-xs font-bold text-[#007050]">Both Companies</span>
+              ) : (
+                <>
+                  {companies.map((c) => {
+                    const active = has(p.id, c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => void toggleAssign(p.id, c.id)}
+                        className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-bold ${
+                          active ? 'border-[#00A070] bg-[#E6F6F0] text-[#007050]' : 'border-slate-300 bg-white text-slate-500'
+                        }`}
+                      >
+                        {active && <Check className="h-3.5 w-3.5" />} {c.invoice_prefix} {c.city}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => void toggleActive(p)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${p.is_active ? 'border-red-200 text-red-700' : 'border-[#00A070] bg-[#00A070] text-white'}`}
+                  >
+                    {p.is_active ? 'Deactivate' : 'Reactivate'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 7. AUDIT LOG (Admin read-only, append-only)
+ * ============================================================================ */
+
+function AuditLogTab() {
+  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  useEffect(() => {
+    supabase
+      .from('audit_log')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(200)
+      .then(({ data }) => {
+        setLogs((data as AuditLogEntry[]) ?? []);
+        setLoading(false);
+      });
+  }, []);
+
+  if (loading) {
+    return <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">Loading audit log…</div>;
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-600">
+        Append-only security log of every bill <strong>create</strong>, <strong>update</strong>, <strong>payment</strong>, <strong>cancel</strong>, and <strong>backup</strong>. Nobody can edit or delete these entries.
+      </div>
+      {logs.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">No audit events recorded yet.</div>
+      ) : (
+        <div className="space-y-2">
+          {logs.map((log) => (
+            <div key={log.id} className="rounded-xl border border-slate-200 bg-white p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className={`rounded-full px-2 py-0.5 font-bold uppercase ${
+                    log.action === 'cancel' ? 'bg-red-100 text-red-800'
+                    : log.action === 'create' ? 'bg-[#E6F6F0] text-[#007050]'
+                    : log.action === 'payment' ? 'bg-[#E6F4FC] text-[#006AA8]'
+                    : 'bg-slate-100 text-slate-700'
+                  }`}>
+                    {log.action}
+                  </span>
+                  <span className="font-bold text-[#101020]">{log.entity_type}</span>
+                  <span className="text-slate-600">by <strong>{log.actor_email || 'system'}</strong></span>
+                </div>
+                <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                  <span>{new Date(log.created_at).toLocaleString('en-IN')}</span>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedId(expandedId === log.id ? null : log.id)}
+                    className="rounded border border-slate-200 px-2 py-0.5 font-semibold text-[#101020] hover:bg-slate-100"
+                  >
+                    {expandedId === log.id ? 'Hide JSON' : 'Details'}
+                  </button>
+                </div>
+              </div>
+              {expandedId === log.id && (
+                <div className="mt-2 grid grid-cols-1 gap-2 border-t border-slate-100 pt-2 lg:grid-cols-2">
+                  <div>
+                    <div className="mb-1 text-[10px] font-bold uppercase text-slate-500">Old</div>
+                    <pre className="max-h-60 overflow-auto rounded-lg bg-slate-50 p-2 text-[10px] text-slate-800">
+                      {log.old_data ? JSON.stringify(log.old_data, null, 2) : '—'}
+                    </pre>
+                  </div>
+                  <div>
+                    <div className="mb-1 text-[10px] font-bold uppercase text-slate-500">New</div>
+                    <pre className="max-h-60 overflow-auto rounded-lg bg-slate-50 p-2 text-[10px] text-slate-800">
+                      {log.new_data ? JSON.stringify(log.new_data, null, 2) : '—'}
+                    </pre>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 8. BACKUP EXPORT
+ * ============================================================================ */
+
+function BackupTab({ onBackupDone }: { onBackupDone: () => Promise<void> }) {
+  const { companies } = useAuth();
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const lastBackup = companies.map((c) => c.last_backup_at).filter(Boolean).sort().pop() ?? null;
+
+  const handleExport = async () => {
+    setBusy(true);
+    setMsg(null);
+    const { data, error } = await supabase.rpc('export_backup_json');
+    setBusy(false);
+    if (error || !data) {
+      setMsg({ type: 'err', text: error?.message ?? 'Backup failed.' });
+      return;
+    }
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `lucky-billing-backup-${todayISODate()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    await onBackupDone();
+    setMsg({ type: 'ok', text: 'Full database backup downloaded successfully.' });
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-5">
+        <h2 className="text-base font-extrabold text-[#101020]">Full Database Backup</h2>
+        <p className="mt-1 text-sm text-slate-600">
+          Exports all 13 tables (companies, profiles, models, variants, colours, batteries, customers, invoices, items, vehicle units, payments, and audit log) into one downloadable JSON file.
+        </p>
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <div className="text-sm">
+            <span className="text-slate-600">Last backup: </span>
+            <strong className="text-[#101020]">
+              {lastBackup ? new Date(lastBackup).toLocaleString('en-IN') : 'Never'}
+            </strong>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleExport()}
+            className="inline-flex items-center gap-2 rounded-xl bg-[#00A070] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#007050] disabled:opacity-60"
+          >
+            <Download className="h-4 w-4" />
+            {busy ? 'Exporting…' : 'Export Full Backup (.json)'}
+          </button>
+        </div>
+        <div className="mt-3"><StatusBanner msg={msg} /></div>
+      </div>
+
+      <div className="rounded-2xl border border-[#1090D0]/30 bg-[#E6F4FC] p-4 text-xs text-[#101020]">
+        <p className="font-bold text-[#006AA8]">How to store &amp; restore</p>
+        <ul className="mt-1 list-disc space-y-1 pl-4">
+          <li>Download weekly and save a copy to Google Drive / external USB drive.</li>
+          <li>See <code>supabase/SETUP.md</code> for step-by-step SQL restore instructions.</li>
+        </ul>
+      </div>
+    </div>
+  );
+}
