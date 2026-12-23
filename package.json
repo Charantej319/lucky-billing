@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test:money": "node --experimental-strip-types scripts/test-money.ts",
-    "test:db": "node scripts/test-db-security.mjs"
+    "test:db": "node scripts/test-db-security.mjs",
+    "test:pdf": "node --experimental-strip-types scripts/test-pdf.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0",

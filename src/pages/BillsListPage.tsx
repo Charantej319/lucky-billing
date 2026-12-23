@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Ban,
+  ChevronLeft,
+  ChevronRight,
   Edit3,
   Eye,
   IndianRupee,
@@ -14,90 +16,93 @@ import { formatIndianDate, formatINR } from '../lib/money';
 import type { Invoice, InvoiceStatus, InvoiceType } from '../types/database';
 import { AddPaymentModal } from '../components/AddPaymentModal';
 
+const PAGE_SIZE = 50;
+
+interface SearchInvoicesResult {
+  total_count: number;
+  active_count: number;
+  cancelled_count: number;
+  active_sales_paise: number;
+  pending_balance_paise: number;
+  limit: number;
+  offset: number;
+  rows: Invoice[];
+}
+
 export function BillsListPage() {
   const { activeCompany } = useAuth();
   const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [chassisByInvoice, setChassisByInvoice] = useState<Record<string, string[]>>({});
+  const [totalCount, setTotalCount] = useState(0);
+  const [summary, setSummary] = useState({
+    activeCount: 0,
+    activeTotal: 0,
+    pending: 0,
+    cancelled: 0,
+  });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | InvoiceStatus>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | InvoiceType>('all');
   const [pendingOnly, setPendingOnly] = useState(false);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
+  const [offset, setOffset] = useState(0);
 
   const [payingInvoice, setPayingInvoice] = useState<Invoice | null>(null);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQuery(query), 250);
+    return () => window.clearTimeout(t);
+  }, [query]);
+
+  useEffect(() => {
+    setOffset(0);
+  }, [activeCompany?.id, debouncedQuery, statusFilter, typeFilter, pendingOnly, fromDate, toDate]);
 
   const load = useCallback(async () => {
     if (!activeCompany) return;
     setLoading(true);
     setError(null);
-    const [invRes, unitsRes] = await Promise.all([
-      supabase
-        .from('invoices')
-        .select('*')
-        .eq('company_id', activeCompany.id)
-        .order('invoice_date', { ascending: false })
-        .order('created_at', { ascending: false })
-        .limit(500),
-      supabase
-        .from('invoice_vehicle_units')
-        .select('invoice_id, chassis_no')
-        .eq('company_id', activeCompany.id),
-    ]);
-    if (invRes.error) setError(invRes.error.message);
-    else setInvoices((invRes.data as Invoice[]) ?? []);
-
-    const map: Record<string, string[]> = {};
-    for (const row of (unitsRes.data as Array<{ invoice_id: string; chassis_no: string }>) ?? []) {
-      if (!map[row.invoice_id]) map[row.invoice_id] = [];
-      if (row.chassis_no) map[row.invoice_id].push(row.chassis_no.toLowerCase());
+    const { data, error: rpcError } = await supabase.rpc('search_invoices', {
+      p_company_id: activeCompany.id,
+      p_query: debouncedQuery,
+      p_status: statusFilter,
+      p_invoice_type: typeFilter,
+      p_pending_only: pendingOnly,
+      p_from_date: fromDate || null,
+      p_to_date: toDate || null,
+      p_limit: PAGE_SIZE,
+      p_offset: offset,
+    });
+    if (rpcError) {
+      setError(rpcError.message);
+      setInvoices([]);
+      setTotalCount(0);
+    } else if (data) {
+      const res = data as SearchInvoicesResult;
+      setInvoices(res.rows ?? []);
+      setTotalCount(Number(res.total_count ?? 0));
+      setSummary({
+        activeCount: Number(res.active_count ?? 0),
+        activeTotal: Number(res.active_sales_paise ?? 0),
+        pending: Number(res.pending_balance_paise ?? 0),
+        cancelled: Number(res.cancelled_count ?? 0),
+      });
     }
-    setChassisByInvoice(map);
     setLoading(false);
-  }, [activeCompany]);
+  }, [activeCompany, debouncedQuery, statusFilter, typeFilter, pendingOnly, fromDate, toDate, offset]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return invoices.filter((inv) => {
-      if (statusFilter !== 'all' && inv.status !== statusFilter) return false;
-      if (typeFilter !== 'all' && inv.invoice_type !== typeFilter) return false;
-      if (pendingOnly && (inv.status !== 'active' || inv.balance_due_paise <= 0)) return false;
-      if (fromDate && inv.invoice_date < fromDate) return false;
-      if (toDate && inv.invoice_date > toDate) return false;
-      if (!q) return true;
-      const chassisList = chassisByInvoice[inv.id] ?? [];
-      return (
-        inv.invoice_number.toLowerCase().includes(q) ||
-        inv.customer_name.toLowerCase().includes(q) ||
-        inv.customer_shop_name.toLowerCase().includes(q) ||
-        inv.customer_phone.toLowerCase().includes(q) ||
-        chassisList.some((ch) => ch.includes(q))
-      );
-    });
-  }, [invoices, chassisByInvoice, query, statusFilter, typeFilter, pendingOnly, fromDate, toDate]);
-
-  const summary = useMemo(() => {
-    let activeCount = 0;
-    let activeTotal = 0;
-    let pending = 0;
-    let cancelled = 0;
-    for (const inv of filtered) {
-      if (inv.status === 'cancelled') cancelled += 1;
-      else {
-        activeCount += 1;
-        activeTotal += inv.grand_total_paise;
-        pending += inv.balance_due_paise;
-      }
-    }
-    return { activeCount, activeTotal, pending, cancelled };
-  }, [filtered]);
+  const rangeStart = totalCount === 0 ? 0 : offset + 1;
+  const rangeEnd = Math.min(offset + invoices.length, totalCount);
+  const canPrev = offset > 0;
+  const canNext = offset + PAGE_SIZE < totalCount;
 
   return (
     <div className="space-y-4">
@@ -182,7 +187,7 @@ export function BillsListPage() {
 
       {loading ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500">Loading bills…</div>
-      ) : filtered.length === 0 ? (
+      ) : invoices.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-600">
           No bills match your search/filters.
         </div>
@@ -190,7 +195,7 @@ export function BillsListPage() {
         <>
           {/* Mobile cards */}
           <div className="space-y-2.5 md:hidden">
-            {filtered.map((inv) => (
+            {invoices.map((inv) => (
               <div key={inv.id} className={`rounded-2xl border bg-white p-3.5 ${inv.status === 'cancelled' ? 'border-red-200 bg-red-50/30' : 'border-slate-200'}`}>
                 <div className="flex items-start justify-between gap-2">
                   <div>
@@ -255,7 +260,7 @@ export function BillsListPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filtered.map((inv) => (
+                {invoices.map((inv) => (
                   <tr key={inv.id} className={inv.status === 'cancelled' ? 'bg-red-50/40' : 'hover:bg-slate-50'}>
                     <td className="px-4 py-3 font-mono font-extrabold">{inv.invoice_number}</td>
                     <td className="px-3 py-3 text-xs whitespace-nowrap">{formatIndianDate(inv.invoice_date)}</td>
@@ -301,6 +306,32 @@ export function BillsListPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+
+          {/* Pagination */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs">
+            <span className="text-slate-600">
+              Showing <strong className="tabular-nums">{rangeStart.toLocaleString('en-IN')}–{rangeEnd.toLocaleString('en-IN')}</strong> of{' '}
+              <strong className="tabular-nums">{totalCount.toLocaleString('en-IN')}</strong> bills
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!canPrev}
+                onClick={() => setOffset((o) => Math.max(0, o - PAGE_SIZE))}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 font-bold text-[#101020] hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" /> Previous
+              </button>
+              <button
+                type="button"
+                disabled={!canNext}
+                onClick={() => setOffset((o) => o + PAGE_SIZE)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 font-bold text-[#101020] hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Next <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </>
       )}

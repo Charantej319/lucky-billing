@@ -7,11 +7,14 @@ import {
   Download,
   Edit3,
   History,
+  Package,
   Palette,
   Plus,
   Scooter,
+  Search,
   ShieldCheck,
   Tag,
+  Trash2,
   Upload,
   Users,
   X,
@@ -19,23 +22,29 @@ import {
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
 import { formatGstBps, formatINR, todayISODate } from '../lib/money';
+import { deleteCatalogImage, uploadCatalogImage } from '../lib/storage';
 import {
   GST_RATE_OPTIONS,
+  PRODUCT_CATEGORY_LABELS,
   type AuditLogEntry,
   type BatteryType,
   type Colour,
   type Company,
   type ModelVariant,
+  type Product,
+  type ProductCategory,
   type Profile,
   type UserCompany,
   type VehicleModel,
 } from '../types/database';
 import { MoneyInput } from '../components/MoneyInput';
 import { BrandLogo } from '../components/BrandLogo';
+import { CatalogImage } from '../components/CatalogImage';
 
 type AdminTab =
   | 'models'
   | 'variants'
+  | 'products'
   | 'batteries'
   | 'colours'
   | 'companies'
@@ -59,6 +68,7 @@ export function AdminPage() {
   const tabs: Array<{ id: AdminTab; label: string; icon: typeof Scooter }> = [
     { id: 'models', label: 'Models', icon: Scooter },
     { id: 'variants', label: 'Variants & Prices', icon: Tag },
+    { id: 'products', label: 'Spare Parts & Accessories', icon: Package },
     { id: 'batteries', label: 'Batteries', icon: BatteryCharging },
     { id: 'colours', label: 'Colours', icon: Palette },
     { id: 'companies', label: 'Companies', icon: Building2 },
@@ -99,6 +109,7 @@ export function AdminPage() {
 
       {tab === 'models' && <ModelsTab />}
       {tab === 'variants' && <VariantsTab />}
+      {tab === 'products' && <ProductsTab />}
       {tab === 'batteries' && <BatteriesTab />}
       {tab === 'colours' && <ColoursTab />}
       {tab === 'companies' && <CompaniesTab onUpdated={refreshAccount} />}
@@ -120,6 +131,85 @@ function StatusBanner({ msg }: { msg: { type: 'ok' | 'err'; text: string } | nul
       }`}
     >
       {msg.text}
+    </div>
+  );
+}
+
+function ImageUploadField({
+  folder,
+  value,
+  label,
+  onChange,
+  onError,
+}: {
+  folder: 'products' | 'models' | 'batteries';
+  value: string;
+  label: string;
+  onChange: (nextPath: string) => void;
+  onError: (message: string) => void;
+}) {
+  const [uploading, setUploading] = useState(false);
+
+  const handleFile = async (file: File | undefined) => {
+    if (!file) return;
+    setUploading(true);
+    try {
+      const nextPath = await uploadCatalogImage(folder, file, value);
+      onChange(nextPath);
+    } catch (err) {
+      onError((err as Error).message || 'Upload failed.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleRemove = async () => {
+    if (!value) return;
+    setUploading(true);
+    try {
+      await deleteCatalogImage(value);
+      onChange('');
+    } catch (err) {
+      onError((err as Error).message || 'Delete failed.');
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="sm:col-span-2 lg:col-span-3">
+      <label className="mb-1 block text-xs font-bold text-slate-700">
+        {label} (JPG, PNG, or WebP · auto-resized to ~800px &amp; compressed)
+      </label>
+      <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+        <CatalogImage path={value} alt={label} className="h-16 w-16 rounded-lg border border-slate-300 bg-white object-cover" />
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <label className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-[#1090D0] px-3 py-2 font-bold text-white hover:bg-[#006AA8] ${uploading ? 'opacity-60' : ''}`}>
+            <Upload className="h-3.5 w-3.5" />
+            {uploading ? 'Uploading…' : value ? 'Replace Image' : 'Upload Image'}
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              disabled={uploading}
+              className="hidden"
+              onChange={(e) => {
+                void handleFile(e.target.files?.[0]);
+                e.target.value = '';
+              }}
+            />
+          </label>
+          {value && (
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => void handleRemove()}
+              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-2 font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> Remove
+            </button>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
@@ -160,6 +250,7 @@ function ModelsTab() {
       mileage: (form.mileage ?? '').trim(),
       battery_warranty_months: Math.max(0, Math.trunc(form.battery_warranty_months ?? 12)),
       charger_warranty_months: Math.max(0, Math.trunc(form.charger_warranty_months ?? 12)),
+      image_url: (form.image_url ?? '').trim(),
       is_active: form.is_active ?? true,
     };
     const res = form.id
@@ -192,6 +283,7 @@ function ModelsTab() {
               mileage: '',
               battery_warranty_months: 12,
               charger_warranty_months: 12,
+              image_url: '',
               is_active: true,
             })
           }
@@ -240,6 +332,13 @@ function ModelsTab() {
               <label className="mb-1 block text-xs font-bold text-slate-700">Charger Warranty (months)</label>
               <input type="number" min={0} value={form.charger_warranty_months ?? 0} onChange={(e) => setForm({ ...form, charger_warranty_months: Number(e.target.value) })} className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums" />
             </div>
+            <ImageUploadField
+              folder="models"
+              value={form.image_url ?? ''}
+              label="Model Image"
+              onChange={(image_url) => setForm({ ...form, image_url })}
+              onError={(text) => setMsg({ type: 'err', text })}
+            />
           </div>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
             <label className="flex items-center gap-2 text-sm font-semibold">
@@ -277,7 +376,12 @@ function ModelsTab() {
             <tbody className="divide-y divide-slate-100">
               {models.map((m) => (
                 <tr key={m.id} className={m.is_active ? '' : 'opacity-60'}>
-                  <td className="px-4 py-2.5 font-bold text-[#101020]">{m.name}</td>
+                  <td className="px-4 py-2.5">
+                    <div className="flex items-center gap-2.5">
+                      <CatalogImage path={m.image_url} alt={m.name} className="h-9 w-9 rounded-lg border border-slate-200 object-cover" />
+                      <span className="font-bold text-[#101020]">{m.name}</span>
+                    </div>
+                  </td>
                   <td className="px-3 py-2.5 text-xs text-slate-600">{m.old_name || '—'}</td>
                   <td className="px-3 py-2.5 font-mono text-xs">{m.hsn_code}</td>
                   <td className="px-3 py-2.5 text-xs font-bold">{formatGstBps(m.gst_rate_bps)}</td>
@@ -342,6 +446,10 @@ function VariantsTab() {
     e.preventDefault();
     if (!form?.model_id || !form?.battery_type_id || !form?.range_label?.trim()) {
       setMsg({ type: 'err', text: 'Select model, battery type, and enter range label.' });
+      return;
+    }
+    if ((form.retail_price_paise ?? 0) <= 0 || (form.dealer_price_paise ?? 0) <= 0) {
+      setMsg({ type: 'err', text: 'Both Retail and Dealer prices must be greater than ₹0.' });
       return;
     }
     setSaving(true);
@@ -419,11 +527,11 @@ function VariantsTab() {
               <input required value={form.range_label ?? ''} onChange={(e) => setForm({ ...form, range_label: e.target.value })} placeholder="e.g. 80 km" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-bold text-[#007050]">Retail Price (incl. GST)</label>
+              <label className="mb-1 block text-xs font-bold text-[#007050]">Retail Price (incl. GST) *</label>
               <MoneyInput valuePaise={form.retail_price_paise ?? 0} onChangePaise={(p) => setForm({ ...form, retail_price_paise: p })} />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-bold text-[#006AA8]">Dealer Price (incl. GST)</label>
+              <label className="mb-1 block text-xs font-bold text-[#006AA8]">Dealer Price (incl. GST) *</label>
               <MoneyInput valuePaise={form.dealer_price_paise ?? 0} onChangePaise={(p) => setForm({ ...form, dealer_price_paise: p })} />
             </div>
           </div>
@@ -491,7 +599,336 @@ function VariantsTab() {
 }
 
 /* ============================================================================
- * 3. BATTERY TYPES
+ * 3. SHARED PRODUCTS CATALOGUE (spare_part, accessory, battery)
+ * ============================================================================ */
+
+function ProductsTab() {
+  const [rows, setRows] = useState<Product[]>([]);
+  const [categoryFilter, setCategoryFilter] = useState<'all' | ProductCategory>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [form, setForm] = useState<Partial<Product> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    const { data, error } = await supabase.from('products').select('*').order('category').order('name');
+    if (error) setMsg({ type: 'err', text: error.message });
+    else setRows((data as Product[]) ?? []);
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const q = searchQuery.trim().toLowerCase();
+  const filtered = rows.filter((r) => {
+    if (categoryFilter !== 'all' && r.category !== categoryFilter) return false;
+    if (!q) return true;
+    return (
+      r.name.toLowerCase().includes(q) ||
+      r.part_code.toLowerCase().includes(q) ||
+      r.description.toLowerCase().includes(q) ||
+      r.hsn_code.toLowerCase().includes(q)
+    );
+  });
+
+  const handleToggleActive = async (p: Product) => {
+    setMsg(null);
+    const { error } = await supabase
+      .from('products')
+      .update({ is_active: !p.is_active })
+      .eq('id', p.id);
+    if (error) setMsg({ type: 'err', text: error.message });
+    else {
+      setMsg({
+        type: 'ok',
+        text: `${p.name} ${p.is_active ? 'deactivated' : 'activated'} (logged to Audit Log).`,
+      });
+      await load();
+    }
+  };
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!form?.name?.trim()) return;
+    if (!form.hsn_code?.trim()) {
+      setMsg({ type: 'err', text: 'HSN code is required.' });
+      return;
+    }
+    if (form.gst_rate_bps === undefined || form.gst_rate_bps === null) {
+      setMsg({ type: 'err', text: 'GST % is required.' });
+      return;
+    }
+    if ((form.retail_price_paise ?? 0) <= 0 || (form.dealer_price_paise ?? 0) <= 0) {
+      setMsg({ type: 'err', text: 'Both Retail and Dealer prices must be greater than ₹0.' });
+      return;
+    }
+    setSaving(true);
+    setMsg(null);
+    const payload = {
+      name: form.name.trim(),
+      category: form.category ?? 'spare_part',
+      part_code: (form.part_code ?? '').trim(),
+      description: (form.description ?? '').trim(),
+      hsn_code: form.hsn_code.trim(),
+      gst_rate_bps: Number(form.gst_rate_bps),
+      retail_price_paise: Math.max(0, Math.trunc(form.retail_price_paise ?? 0)),
+      dealer_price_paise: Math.max(0, Math.trunc(form.dealer_price_paise ?? 0)),
+      warranty_months:
+        form.warranty_months === null || form.warranty_months === undefined || String(form.warranty_months) === ''
+          ? null
+          : Math.max(0, Math.trunc(Number(form.warranty_months))),
+      image_url: (form.image_url ?? '').trim(),
+      is_active: form.is_active ?? true,
+    };
+    const res = form.id
+      ? await supabase.from('products').update(payload).eq('id', form.id)
+      : await supabase.from('products').insert(payload);
+    setSaving(false);
+    if (res.error) setMsg({ type: 'err', text: res.error.message });
+    else {
+      setMsg({ type: 'ok', text: form.id ? 'Product updated (logged to Audit Log). Saved bills keep their original snapshots.' : 'Product added (logged to Audit Log).' });
+      setForm(null);
+      await load();
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white p-4">
+        <div>
+          <h2 className="text-base font-extrabold text-[#101020]">Spare Parts &amp; Accessories</h2>
+          <p className="text-xs text-slate-600">
+            Spare parts, accessories &amp; batteries for sale. Both Retail &amp; Dealer prices must be above ₹0 and <strong>INCLUDE GST</strong>.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            setForm({
+              name: '',
+              category: categoryFilter === 'all' ? 'spare_part' : categoryFilter,
+              part_code: '',
+              description: '',
+              hsn_code: '8714',
+              gst_rate_bps: 1800,
+              retail_price_paise: 0,
+              dealer_price_paise: 0,
+              warranty_months: null,
+              image_url: '',
+              is_active: true,
+            })
+          }
+          className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#007050] sm:text-sm"
+        >
+          <Plus className="h-4 w-4" /> Add Product
+        </button>
+      </div>
+
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap gap-1.5">
+          {(['all', 'spare_part', 'accessory', 'battery'] as const).map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              onClick={() => setCategoryFilter(cat)}
+              className={`rounded-lg px-3 py-1.5 text-xs font-bold ${
+                categoryFilter === cat
+                  ? 'bg-[#101020] text-white'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              {cat === 'all' ? `All (${rows.length})` : `${PRODUCT_CATEGORY_LABELS[cat]} (${rows.filter((r) => r.category === cat).length})`}
+            </button>
+          ))}
+        </div>
+        <div className="relative w-full sm:w-64">
+          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search name, code, HSN…"
+            className="w-full rounded-xl border border-slate-300 bg-white py-1.5 pr-3 pl-9 text-xs sm:text-sm"
+          />
+        </div>
+      </div>
+
+      <StatusBanner msg={msg} />
+
+      {form && (
+        <form onSubmit={(e) => void handleSave(e)} className="rounded-2xl border-2 border-[#00A070] bg-white p-4 shadow-sm">
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="font-extrabold text-[#101020]">{form.id ? 'Edit Product' : 'New Product'}</h3>
+            <button type="button" onClick={() => setForm(null)} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Product Name *</label>
+              <input required value={form.name ?? ''} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Controller 60V 30A" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Category *</label>
+              <select
+                required
+                value={form.category ?? 'spare_part'}
+                onChange={(e) => {
+                  const category = e.target.value as ProductCategory;
+                  const defaultHsn = category === 'battery' ? '8507' : '8714';
+                  setForm({ ...form, category, hsn_code: form.id ? form.hsn_code : defaultHsn });
+                }}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold"
+              >
+                <option value="spare_part">Spare Part</option>
+                <option value="accessory">Accessory</option>
+                <option value="battery">Battery</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Part Code (optional)</label>
+              <input value={form.part_code ?? ''} onChange={(e) => setForm({ ...form, part_code: e.target.value })} placeholder="e.g. SP-CTRL-60" className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">HSN Code *</label>
+              <input required value={form.hsn_code ?? ''} onChange={(e) => setForm({ ...form, hsn_code: e.target.value })} placeholder="e.g. 8714 / 8507" className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm" />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">GST % *</label>
+              <select required value={form.gst_rate_bps ?? 1800} onChange={(e) => setForm({ ...form, gst_rate_bps: Number(e.target.value) })} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-semibold">
+                {GST_RATE_OPTIONS.map((o) => <option key={o.bps} value={o.bps}>{o.label}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">Warranty (months, optional)</label>
+              <input
+                type="number"
+                min={0}
+                value={form.warranty_months ?? ''}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    warranty_months: e.target.value === '' ? null : Number(e.target.value),
+                  })
+                }
+                placeholder="Leave blank if none"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-[#007050]">Retail Price (incl. GST) *</label>
+              <MoneyInput valuePaise={form.retail_price_paise ?? 0} onChangePaise={(p) => setForm({ ...form, retail_price_paise: p })} />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold text-[#006AA8]">Dealer Price (incl. GST) *</label>
+              <MoneyInput valuePaise={form.dealer_price_paise ?? 0} onChangePaise={(p) => setForm({ ...form, dealer_price_paise: p })} />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-3">
+              <label className="mb-1 block text-xs font-bold text-slate-700">Description (optional)</label>
+              <input value={form.description ?? ''} onChange={(e) => setForm({ ...form, description: e.target.value })} placeholder="Specs, compatibility, or notes" className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+            </div>
+            <ImageUploadField
+              folder="products"
+              value={form.image_url ?? ''}
+              label="Product Image"
+              onChange={(image_url) => setForm({ ...form, image_url })}
+              onError={(text) => setMsg({ type: 'err', text })}
+            />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+            <label className="flex items-center gap-2 text-sm font-semibold">
+              <input type="checkbox" checked={form.is_active ?? true} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} className="h-4 w-4 accent-[#00A070]" />
+              Active
+            </label>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setForm(null)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
+              <button type="submit" disabled={saving} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-4 py-2 text-sm font-bold text-white hover:bg-[#007050]">
+                <Check className="h-4 w-4" /> {saving ? 'Saving…' : 'Save Product'}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {loading ? (
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">Loading products…</div>
+      ) : filtered.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-600">
+          No products in this category yet. Click &ldquo;Add Product&rdquo; to build your spare parts, accessories &amp; batteries catalogue.
+        </div>
+      ) : (
+        <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+          <table className="w-full min-w-[760px] text-left text-sm">
+            <thead className="border-b border-slate-200 bg-slate-50 text-xs font-bold uppercase text-slate-600">
+              <tr>
+                <th className="px-4 py-3">Product</th>
+                <th className="px-3 py-3">Category</th>
+                <th className="px-3 py-3">Part Code</th>
+                <th className="px-3 py-3">HSN</th>
+                <th className="px-3 py-3">GST</th>
+                <th className="px-3 py-3 text-right">Retail (incl.)</th>
+                <th className="px-3 py-3 text-right">Dealer (incl.)</th>
+                <th className="px-3 py-3">Warranty</th>
+                <th className="px-3 py-3 text-center">Status</th>
+                <th className="px-3 py-3 text-right">Action</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filtered.map((p) => (
+                <tr key={p.id} className={p.is_active ? '' : 'opacity-60'}>
+                  <td className="px-4 py-2.5">
+                    <div className="flex items-center gap-2.5">
+                      <CatalogImage path={p.image_url} alt={p.name} className="h-9 w-9 rounded-lg border border-slate-200 object-cover" />
+                      <div>
+                        <div className="font-bold text-[#101020]">{p.name}</div>
+                        {p.description && <div className="text-[11px] text-slate-500">{p.description}</div>}
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-3 py-2.5 text-xs font-semibold">{PRODUCT_CATEGORY_LABELS[p.category]}</td>
+                  <td className="px-3 py-2.5 font-mono text-xs">{p.part_code || '—'}</td>
+                  <td className="px-3 py-2.5 font-mono text-xs">{p.hsn_code}</td>
+                  <td className="px-3 py-2.5 text-xs font-bold">{formatGstBps(p.gst_rate_bps)}</td>
+                  <td className="px-3 py-2.5 text-right font-bold text-[#007050] tabular-nums">{formatINR(p.retail_price_paise, { showDecimals: false })}</td>
+                  <td className="px-3 py-2.5 text-right font-bold text-[#006AA8] tabular-nums">{formatINR(p.dealer_price_paise, { showDecimals: false })}</td>
+                  <td className="px-3 py-2.5 text-xs">{p.warranty_months != null ? `${p.warranty_months} mo` : '—'}</td>
+                  <td className="px-3 py-2.5 text-center">
+                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${p.is_active ? 'bg-[#E6F6F0] text-[#007050]' : 'bg-slate-200 text-slate-600'}`}>
+                      {p.is_active ? 'Active' : 'Inactive'}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                    <div className="inline-flex items-center gap-1.5">
+                      <button type="button" onClick={() => setForm(p)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">
+                        <Edit3 className="h-3.5 w-3.5" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleActive(p)}
+                        className={`rounded-lg border px-2 py-1 text-xs font-semibold ${
+                          p.is_active
+                            ? 'border-red-200 text-red-700 hover:bg-red-50'
+                            : 'border-[#00A070]/40 bg-[#E6F6F0] text-[#007050]'
+                        }`}
+                      >
+                        {p.is_active ? 'Deactivate' : 'Activate'}
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ============================================================================
+ * 4. BATTERY TYPES
  * ============================================================================ */
 
 function BatteriesTab() {
@@ -515,6 +952,7 @@ function BatteriesTab() {
     const payload = {
       name: form.name.trim(),
       description: (form.description ?? '').trim(),
+      image_url: (form.image_url ?? '').trim(),
       is_active: form.is_active ?? true,
     };
     const res = form.id
@@ -532,13 +970,13 @@ function BatteriesTab() {
     <div className="space-y-3">
       <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4">
         <h2 className="text-base font-extrabold text-[#101020]">Battery Types</h2>
-        <button type="button" onClick={() => setForm({ name: '', description: '', is_active: true })} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white sm:text-sm">
+        <button type="button" onClick={() => setForm({ name: '', description: '', image_url: '', is_active: true })} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white sm:text-sm">
           <Plus className="h-4 w-4" /> Add Battery
         </button>
       </div>
       <StatusBanner msg={msg} />
       {form && (
-        <form onSubmit={(e) => void handleSave(e)} className="grid grid-cols-1 gap-3 rounded-2xl border-2 border-[#00A070] bg-white p-4 sm:grid-cols-3">
+        <form onSubmit={(e) => void handleSave(e)} className="grid grid-cols-1 gap-3 rounded-2xl border-2 border-[#00A070] bg-white p-4 sm:grid-cols-2 lg:grid-cols-3">
           <input required placeholder="Name (e.g. LFP 60V 30Ah)" value={form.name ?? ''} onChange={(e) => setForm({ ...form, name: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
           <input placeholder="Description (optional)" value={form.description ?? ''} onChange={(e) => setForm({ ...form, description: e.target.value })} className="rounded-lg border border-slate-300 px-3 py-2 text-sm" />
           <div className="flex items-center justify-between gap-2">
@@ -551,14 +989,24 @@ function BatteriesTab() {
               <button type="submit" className="rounded-lg bg-[#00A070] px-3 py-1.5 text-xs font-bold text-white">Save</button>
             </div>
           </div>
+          <ImageUploadField
+            folder="batteries"
+            value={form.image_url ?? ''}
+            label="Battery Image"
+            onChange={(image_url) => setForm({ ...form, image_url })}
+            onError={(text) => setMsg({ type: 'err', text })}
+          />
         </form>
       )}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {rows.map((r) => (
-          <div key={r.id} className={`flex items-center justify-between rounded-xl border border-slate-200 bg-white p-3.5 ${r.is_active ? '' : 'opacity-60'}`}>
-            <div>
-              <div className="font-bold text-[#101020]">{r.name}</div>
-              {r.description && <div className="text-xs text-slate-500">{r.description}</div>}
+          <div key={r.id} className={`flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white p-3.5 ${r.is_active ? '' : 'opacity-60'}`}>
+            <div className="flex items-center gap-2.5">
+              <CatalogImage path={r.image_url} alt={r.name} className="h-10 w-10 rounded-lg border border-slate-200 object-cover" />
+              <div>
+                <div className="font-bold text-[#101020]">{r.name}</div>
+                {r.description && <div className="text-xs text-slate-500">{r.description}</div>}
+              </div>
             </div>
             <button type="button" onClick={() => setForm(r)} className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">Edit</button>
           </div>
@@ -877,15 +1325,25 @@ function EmployeesTab() {
   };
 
   const toggleActive = async (p: Profile) => {
-    const { error } = await supabase.from('profiles').update({ is_active: !p.is_active }).eq('id', p.id);
+    setMsg(null);
+    const nextActive = !p.is_active;
+    const { error } = await supabase.from('profiles').update({ is_active: nextActive }).eq('id', p.id);
     if (error) setMsg({ type: 'err', text: error.message });
-    else await load();
+    else {
+      setMsg({
+        type: 'ok',
+        text: nextActive
+          ? `Activated ${p.email}. Assign their company access if not already selected.`
+          : `Deactivated ${p.email}.`,
+      });
+      await load();
+    }
   };
 
   return (
     <div className="space-y-3">
       <div className="rounded-xl border border-[#1090D0]/40 bg-[#E6F4FC] px-4 py-3 text-xs text-[#101020]">
-        Add new employees in <strong>Supabase Dashboard → Authentication → Users → Add user</strong> (check <em>Auto Confirm User</em>). They appear below so you can assign company access.
+        Add new employees in <strong>Supabase Dashboard → Authentication → Users → Add user</strong> (check <em>Auto Confirm User</em>). New accounts start <strong>Inactive</strong> until you click <strong>Activate</strong> below and assign company access.
       </div>
       <StatusBanner msg={msg} />
       <div className="space-y-2.5">
@@ -895,7 +1353,7 @@ function EmployeesTab() {
               <div className="flex items-center gap-2">
                 <span className="font-extrabold text-[#101020]">{p.full_name || p.email}</span>
                 <span className={`rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${p.role === 'admin' ? 'bg-[#FEF7E0] border border-[#F0B010]' : 'bg-slate-100 text-slate-700'}`}>{p.role}</span>
-                {!p.is_active && <span className="rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-800">Inactive</span>}
+                {!p.is_active && <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900">Inactive</span>}
               </div>
               <p className="text-xs text-slate-500">{p.email}</p>
             </div>
@@ -922,9 +1380,9 @@ function EmployeesTab() {
                   <button
                     type="button"
                     onClick={() => void toggleActive(p)}
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-semibold ${p.is_active ? 'border-red-200 text-red-700' : 'border-[#00A070] bg-[#00A070] text-white'}`}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-bold ${p.is_active ? 'border-red-200 text-red-700 hover:bg-red-50' : 'border-[#00A070] bg-[#00A070] text-white hover:bg-[#007050]'}`}
                   >
-                    {p.is_active ? 'Deactivate' : 'Reactivate'}
+                    {p.is_active ? 'Deactivate' : 'Activate'}
                   </button>
                 </>
               )}
@@ -937,29 +1395,46 @@ function EmployeesTab() {
 }
 
 /* ============================================================================
- * 7. AUDIT LOG (Admin read-only, append-only)
+ * 7. AUDIT LOG (Admin read-only, append-only, paged)
  * ============================================================================ */
+
+const AUDIT_PAGE_SIZE = 50;
 
 function AuditLogTab() {
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
+    setLoading(true);
     supabase
       .from('audit_log')
-      .select('*')
+      .select('*', { count: 'exact' })
       .order('created_at', { ascending: false })
-      .limit(200)
-      .then(({ data }) => {
+      .order('id', { ascending: false })
+      .range(offset, offset + AUDIT_PAGE_SIZE - 1)
+      .then(({ data, count }) => {
+        if (!active) return;
         setLogs((data as AuditLogEntry[]) ?? []);
+        setTotalCount(count ?? 0);
         setLoading(false);
       });
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [offset]);
 
-  if (loading) {
+  if (loading && logs.length === 0) {
     return <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">Loading audit log…</div>;
   }
+
+  const rangeStart = totalCount === 0 ? 0 : offset + 1;
+  const rangeEnd = Math.min(offset + logs.length, totalCount);
+  const canPrev = offset > 0;
+  const canNext = offset + AUDIT_PAGE_SIZE < totalCount;
 
   return (
     <div className="space-y-3">
@@ -1014,6 +1489,31 @@ function AuditLogTab() {
               )}
             </div>
           ))}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs">
+            <span className="text-slate-600">
+              Showing <strong className="tabular-nums">{rangeStart.toLocaleString('en-IN')}–{rangeEnd.toLocaleString('en-IN')}</strong> of{' '}
+              <strong className="tabular-nums">{totalCount.toLocaleString('en-IN')}</strong> events
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!canPrev || loading}
+                onClick={() => setOffset((o) => Math.max(0, o - AUDIT_PAGE_SIZE))}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 font-bold text-[#101020] hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={!canNext || loading}
+                onClick={() => setOffset((o) => o + AUDIT_PAGE_SIZE)}
+                className="rounded-lg border border-slate-300 px-3 py-1.5 font-bold text-[#101020] hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -1021,12 +1521,40 @@ function AuditLogTab() {
 }
 
 /* ============================================================================
- * 8. BACKUP EXPORT
+ * 8. BACKUP EXPORT (chunked 500-row pages so >1000 rows never truncate)
  * ============================================================================ */
+
+const BACKUP_TABLES = [
+  'companies',
+  'profiles',
+  'user_companies',
+  'vehicle_models',
+  'battery_types',
+  'colours',
+  'model_variants',
+  'products',
+  'customers',
+  'invoices',
+  'invoice_items',
+  'invoice_vehicle_units',
+  'payments',
+  'audit_log',
+] as const;
+
+const BACKUP_PAGE_SIZE = 500;
+
+interface BackupPageResponse {
+  table: string;
+  total_count: number;
+  limit: number;
+  offset: number;
+  rows: unknown[];
+}
 
 function BackupTab({ onBackupDone }: { onBackupDone: () => Promise<void> }) {
   const { companies } = useAuth();
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<string | null>(null);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const lastBackup = companies.map((c) => c.last_backup_at).filter(Boolean).sort().pop() ?? null;
@@ -1034,21 +1562,71 @@ function BackupTab({ onBackupDone }: { onBackupDone: () => Promise<void> }) {
   const handleExport = async () => {
     setBusy(true);
     setMsg(null);
-    const { data, error } = await supabase.rpc('export_backup_json');
-    setBusy(false);
-    if (error || !data) {
-      setMsg({ type: 'err', text: error?.message ?? 'Backup failed.' });
-      return;
+    setProgress('Starting backup export…');
+    try {
+      const tables: Record<string, unknown[]> = {};
+      let grandRowCount = 0;
+
+      for (const table of BACKUP_TABLES) {
+        const collected: unknown[] = [];
+        let pageOffset = 0;
+        let total = 0;
+
+        while (true) {
+          setProgress(
+            total > 0
+              ? `Exporting ${table} (${pageOffset.toLocaleString('en-IN')} / ${total.toLocaleString('en-IN')})…`
+              : `Exporting ${table}…`,
+          );
+          const { data, error } = await supabase.rpc('export_backup_page', {
+            p_table: table,
+            p_limit: BACKUP_PAGE_SIZE,
+            p_offset: pageOffset,
+          });
+          if (error || !data) {
+            throw new Error(error?.message ?? `Failed exporting ${table}.`);
+          }
+          const page = data as BackupPageResponse;
+          const pageRows = Array.isArray(page.rows) ? page.rows : [];
+          total = Number(page.total_count ?? 0);
+          collected.push(...pageRows);
+          pageOffset += pageRows.length;
+          if (pageRows.length === 0 || pageOffset >= total) break;
+        }
+
+        tables[table] = collected;
+        grandRowCount += collected.length;
+      }
+
+      setProgress('Recording backup timestamp…');
+      const { data: exportedAt, error: markErr } = await supabase.rpc('mark_backup_completed');
+      if (markErr) throw new Error(markErr.message);
+
+      const payload = {
+        exported_at: typeof exportedAt === 'string' ? exportedAt : new Date().toISOString(),
+        version: '2.0',
+        tables,
+      };
+
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `lucky-billing-backup-${todayISODate()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+
+      await onBackupDone();
+      setMsg({
+        type: 'ok',
+        text: `Full database backup downloaded (${grandRowCount.toLocaleString('en-IN')} rows across ${BACKUP_TABLES.length} tables).`,
+      });
+    } catch (err) {
+      setMsg({ type: 'err', text: (err as Error).message || 'Backup failed.' });
+    } finally {
+      setProgress(null);
+      setBusy(false);
     }
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `lucky-billing-backup-${todayISODate()}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    await onBackupDone();
-    setMsg({ type: 'ok', text: 'Full database backup downloaded successfully.' });
   };
 
   return (
@@ -1056,7 +1634,7 @@ function BackupTab({ onBackupDone }: { onBackupDone: () => Promise<void> }) {
       <div className="rounded-2xl border border-slate-200 bg-white p-5">
         <h2 className="text-base font-extrabold text-[#101020]">Full Database Backup</h2>
         <p className="mt-1 text-sm text-slate-600">
-          Exports all 13 tables (companies, profiles, models, variants, colours, batteries, customers, invoices, items, vehicle units, payments, and audit log) into one downloadable JSON file.
+          Exports all 14 tables in 500-row pages (no 1,000-row limit) into one downloadable JSON file compatible with <code>scripts/restore-backup.mjs</code>.
         </p>
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
           <div className="text-sm">
@@ -1075,6 +1653,9 @@ function BackupTab({ onBackupDone }: { onBackupDone: () => Promise<void> }) {
             {busy ? 'Exporting…' : 'Export Full Backup (.json)'}
           </button>
         </div>
+        {progress && (
+          <div className="mt-2 text-xs font-semibold text-[#006AA8]">{progress}</div>
+        )}
         <div className="mt-3"><StatusBanner msg={msg} /></div>
       </div>
 

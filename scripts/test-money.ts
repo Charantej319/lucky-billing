@@ -4,6 +4,7 @@ import {
   calculateInvoice,
   calculateLine,
   formatINR,
+  normalizeInvoiceSeq,
   parseRupeesToPaise,
 } from '../src/lib/money.ts';
 
@@ -82,13 +83,68 @@ const over = calculateInvoice(
 );
 assert.ok(over.error);
 
-// 8. Overpayment clamps balance due to 0
+// 8. Overpayment triggers validation error and clamps balance due to 0
 const overpaid = calculateInvoice(
   [{ qty: 1, unit_price_incl_paise: 500000, discount_paise: 0, gst_rate_bps: 500 }],
   'intra',
   600000,
 );
+assert.ok(overpaid.error);
 assert.equal(overpaid.balance_due_paise, 0);
+
+// 8b. Numeric invoice serial normalization
+assert.equal(normalizeInvoiceSeq('0042'), '42');
+assert.equal(normalizeInvoiceSeq('42'), '42');
+assert.equal(normalizeInvoiceSeq('0000'), '0');
+assert.equal(normalizeInvoiceSeq('000123'), '123');
+
+// 8c. Proportional whole-bill flat discount across mixed GST rates (5% EV + 18% charger)
+const prop = calculateInvoice(
+  [
+    { qty: 1, unit_price_incl_paise: 6800000, discount_paise: 0, gst_rate_bps: 500 },
+    { qty: 1, unit_price_incl_paise: 500000, discount_paise: 0, gst_rate_bps: 1800 },
+  ],
+  'intra',
+  0,
+  100003, // odd paise to verify exact largest-remainder allocation
+);
+assert.equal(prop.error, null);
+assert.equal(prop.bill_discount_paise, 100003);
+assert.equal(
+  prop.items[0].bill_discount_share_paise + prop.items[1].bill_discount_share_paise,
+  100003,
+);
+assert.equal(prop.subtotal_incl_paise, 7300000 - 100003); // 7199997 (₹71,999.97)
+assert.equal(prop.round_off_paise, 3); // +3 paise rounds to ₹72,000.00
+assert.equal(prop.grand_total_paise, 7200000);
+assert.equal(prop.taxable_total_paise + prop.tax_total_paise, prop.subtotal_incl_paise);
+assert.equal(prop.cgst_total_paise + prop.sgst_total_paise, prop.tax_total_paise);
+
+// 8d. Round-off down (-49p) and up (+50p)
+const rDown = calculateInvoice(
+  [{ qty: 1, unit_price_incl_paise: 10049, discount_paise: 0, gst_rate_bps: 1800 }],
+  'intra',
+  0,
+);
+assert.equal(rDown.round_off_paise, -49);
+assert.equal(rDown.grand_total_paise, 10000);
+
+const rUp = calculateInvoice(
+  [{ qty: 1, unit_price_incl_paise: 10050, discount_paise: 0, gst_rate_bps: 1800 }],
+  'intra',
+  0,
+);
+assert.equal(rUp.round_off_paise, 50);
+assert.equal(rUp.grand_total_paise, 10100);
+
+// 8e. Whole-bill discount > subtotal after item discounts triggers error
+const tooBigDisc = calculateInvoice(
+  [{ qty: 1, unit_price_incl_paise: 10000, discount_paise: 2000, gst_rate_bps: 500 }],
+  'intra',
+  0,
+  9000,
+);
+assert.ok(tooBigDisc.error);
 
 // 9. Indian words (lakh / crore)
 assert.equal(amountInWordsINR(6800000), 'Rupees Sixty Eight Thousand Only');

@@ -41,6 +41,10 @@ export function AddPaymentModal({ invoice, onClose, onSaved }: AddPaymentModalPr
       setError('Payment amount must be greater than ₹0.');
       return;
     }
+    if (effectiveAmount > invoice.balance_due_paise) {
+      setError(`Payment exceeds remaining balance due (${formatINR(invoice.balance_due_paise)}).`);
+      return;
+    }
     setSaving(true);
     setError(null);
     const { error: err } = await supabase.rpc('add_payment', {

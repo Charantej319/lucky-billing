@@ -59,6 +59,21 @@
     width: 100% !important;
     border-radius: 0 !important;
   }
+
+  .a4-sheet thead {
+    display: table-header-group;
+  }
+
+  .a4-sheet tr,
+  .invoice-keep-together {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .print-page-break {
+    break-after: page;
+    page-break-after: always;
+  }
 }
 
 .print-only {

@@ -25,10 +25,12 @@ These are **separate legal businesses**. Never mix their data on a bill.
 
 - **1 admin** — access to both companies.
 - **4–5 employees** — each assigned to one or both companies.
-- Employees can create and edit **any active bill** in their assigned company and give **flat ₹ discounts** (no limit).
-- **Only the admin can cancel a bill.** Cancelled bills are read-only.
+- New auth users start with `is_active = false` until the admin clicks **Activate** and assigns company access.
+- Employees can create and edit **any active bill** in their assigned company, give **flat ₹ discounts** (no limit), and **add** later payments against a balance.
+- **Only the admin can cancel a bill, edit/remove recorded payments, manage master data, view the audit log, or export backups.**
+- Cancelled bills are read-only; cancelled invoice numbers cannot be reused.
 - **Bills are never deleted.**
-- Edit history / audit log is **not required**.
+- **Audit log is kept:** Every bill create, edit, payment, cancel, and backup writes an append-only row to `audit_log` (who, when, old, new). Users cannot edit or delete the log; only the admin can view it.
 
 ## Tech Stack
 
@@ -48,42 +50,43 @@ These are **separate legal businesses**. Never mix their data on a bill.
   - Yellow/Gold: `#F0B010` (accent/badge fill with `#101020` text)
   - Dark Navy: `#101020` (primary text & headings)
 - **Responsive Design:** Mobile-first, also good on a PC
-- **Output:** A4 print / Save as PDF via browser print stylesheet (no thermal receipt or CSV export needed)
+- **Output:** Multi-page A4 Tax Invoice PDF (`jspdf` + `jspdf-autotable`), 3-copy browser Print (Original / Duplicate / Triplicate), and Web Share API PDF sharing for WhatsApp with download fallback.
 
 ## Finalized Business & Billing Decisions
 
 1. **Tax / GST Rules**
-   - Supports **both intra-state (CGST + SGST)** and **inter-state (IGST)** based on customer's state / place of supply (default Telangana `36` → CGST + SGST).
-   - **Tax-inclusive pricing:** Catalog and line item unit prices include GST; taxable value and GST components are back-calculated in exact integer paise.
-   - Standard GST rates: **5%** for EVs, **18%** for accessories / chargers / service (editable per item).
-   - **Round off grand total to nearest ₹1**, storing exact `round_off_paise`.
+   - Supports **both intra-state (CGST + SGST)** and **inter-state (IGST)** based on place of supply (default Telangana `36` → CGST + SGST).
+   - **Tax-inclusive pricing:** Prices include GST; taxable value and GST components are back-calculated in exact integer paise after line-item and proportional whole-bill discounts.
+   - Configurable GST rates: `0%`, `5%`, `12%`, `18%`, `28%` (default `5%` for vehicle models, `18%` for accessory/charger/service lines; editable per line).
+   - **Round off grand total to nearest ₹1**, storing exact `round_off_paise` (`-49` to `+50`) and displaying it on bills and PDFs.
 
 2. **Invoice Numbering**
-   - **Manually entered** numeric suffix by the employee.
-   - Company prefix is locked: `LEV-` for Lucky Electric Vehicles, `LM-` for Lucky Motors (e.g., employee enters `101` → `LEV-101`).
-   - Digits only; unique per company via database `UNIQUE (company_id, invoice_number)` constraint.
+   - **Manually entered** numeric suffix from the paper bill book; leading zeros are preserved for printing (`LEV-0042`).
+   - Numeric duplicates per company (`42` = `0042`) are rejected, including cancelled bills.
 
-3. **EV & Bill Fields**
+3. **Line Items, EV Serials & Warranties**
    - **Non-registration EVs** (no RTO / registration / hypothecation fields).
-   - Vehicle line item fields: **color, chassis no, motor no, battery no, charger no, HSN/SAC**.
-   - **Warranty & terms** prefill from defaults and are **editable per bill** (saved as snapshots on the bill).
+   - **Vehicle lines:** model, variant, colour, mileage, qty, price (> 0), flat ₹ discount, HSN/SAC, GST %, **battery & charger warranty months (editable on each bill line)**. On **retail** bills, every vehicle unit requires its own unique chassis, motor, battery, and charger number.
+   - **Accessory / charger / service lines:** allowed with **no vehicle model** — name, HSN/SAC, GST % (default `18%`), qty, price (> 0), flat ₹ discount, optional editable warranty months, and **no serial numbers required** (even on retail bills).
+   - **Terms & conditions** prefill from company defaults (starting 5 safety terms) and are editable per bill (snapshotted on save).
 
 4. **Discounts**
    - **Flat ₹ amount only** (no percentages).
    - Supported **both per line item and on the whole bill**.
+   - Whole-bill discount is distributed proportionally across lines using exact largest-remainder integer-paise math so GST stays exact across mixed GST rates.
    - No maximum discount limit for employees.
 
 5. **Payments**
-   - Track payment mode/reference (Cash, UPI, Bank Transfer, Finance/EMI, Other/Mixed), amount paid, and balance due on each bill.
+   - Multiple payments per bill: Cash, UPI (with separate per-company QR code), Bajaj Finance (down payment, financed amount, loan reference), Advance, Bank Transfer.
+   - Payments cannot exceed the rounded grand total on create, edit, or `add_payment`; edits cannot lower bill total below already-paid amount.
+   - Only admin can edit/remove recorded payments; employees can add later payments against a balance.
 
-6. **Shared Catalog with Dual Pricing**
-   - Product catalog is **shared across both companies** (managed by admin).
-   - Each item has two tax-inclusive prices: **Retail price** and **Dealer price**.
-   - Selecting customer type (**Retail** or **Dealer**) on a bill picks the corresponding default price (still editable per bill and snapshotted on save).
+6. **Shared Master Catalog with Dual Pricing**
+   - Shared `vehicle_models`, `battery_types`, `colours`, and `model_variants` (Retail & Dealer tax-inclusive prices), managed by admin only.
 
 ## Non-Negotiable Rules
 
 1. **Money precision:** Store money in paise (`BIGINT`) — never floating point.
-2. **Database-enforced security:** Enforce permissions in the database with Row Level Security (RLS), not only by hiding UI buttons.
+2. **Database-enforced security:** Enforce permissions in the database with Row Level Security (RLS), RPC-only writes, and locked `search_path = ''`.
 3. **Secret safety:** The Supabase `service_role` key must never appear in frontend code or git.
-4. **Immutable bill snapshots:** A saved bill keeps a copy of company details, customer details, item names, prices, tax rates, warranty, and terms, so later admin changes do not alter old bills.
+4. **Immutable bill snapshots:** Saved bills keep a copy of company details, UPI QR, customer details, item names, mileage, prices, GST rates, warranty months, and terms, so later admin changes do not alter old bills.

@@ -3,9 +3,14 @@
 ## 1. Run the Database Schema (Fresh Supabase Project)
 1. Open your Supabase project → **SQL Editor** → **New query**.
 2. Paste the entire contents of `supabase/schema.sql` and click **Run** once.
-3. This creates all **13 tables** (`companies`, `profiles`, `user_companies`, `vehicle_models`, `battery_types`, `colours`, `model_variants`, `customers`, `invoices`, `invoice_items`, `invoice_vehicle_units`, `payments`, `audit_log`), RLS policies, append-only audit triggers, atomic billing RPCs, and seeds:
+3. This creates all **14 tables** (`companies`, `profiles`, `user_companies`, `vehicle_models`, `battery_types`, `colours`, `model_variants`, `products`, `customers`, `invoices`, `invoice_items`, `invoice_vehicle_units`, `payments`, `audit_log`), private `product-images` Storage bucket, RLS policies, append-only audit triggers, atomic billing RPCs with server-side catalogue pricing, and seeds:
 
-*(Already ran the earlier v2 `schema.sql`? Run `supabase/migrations/20261223_add_mileage_and_upi_qr.sql` instead — it safely adds the `mileage` and `upi_qr_url` columns and updates the snapshot trigger/RPC without losing any data.)*
+*(Already ran an earlier v2 `schema.sql`? Run these migrations in order in Supabase SQL Editor — none drops data:)*
+1. `supabase/migrations/20261223_add_mileage_and_upi_qr.sql` (if not already run)
+2. `supabase/migrations/20261223_billing_guards_and_restore.sql` (first checks & lists any existing serial clashes, zero-price lines, or overpaid bills before applying constraints)
+3. `supabase/migrations/20261223_bill_discount_roundoff_and_items.sql` (adds whole-bill flat discount proportional split, nearest-₹1 `round_off_paise`, editable per-line warranty, and accessory/charger/service lines)
+4. `supabase/migrations/20261223_server_side_paging_and_aggregates.sql` (adds server-side paging, chassis search, customer/dashboard SQL aggregates, and chunked 500-row backup export RPCs so nothing depends on fetching more than 1000 rows)
+5. `supabase/migrations/20261223_products_catalog_and_pricing.sql` (adds shared `products` catalogue for `spare_part`/`accessory`/`battery`, image fields on models & batteries, private `product-images` Storage bucket, `products` audit & backup, and server-side catalogue pricing enforcement ignoring client-sent prices/GST/HSN)
    - **2 companies:** `LUCKY ELECTRIC VEHICLES` (`LEV-`) and `LUCKY MOTORS` (`LM-`) with your 5 starting terms.
    - **11 models (no prices yet):** BBM Sportz Lite, BBM Sportz Plus, BBM Arena, BBM Arena Big, BBM Veespa, BBM E4, BBM Space 9, BBM Qube, BBM Volt, Bahubali-2, Bahubali-3.
    - Starter battery types (`Graphene`, `Lithium-Ion (LFP)`) and colours.
@@ -22,33 +27,28 @@
    WHERE email = 'admin@example.com';
    ```
 4. Log into the app as admin:
-   - **Admin → Employees**: assign each employee to `LEV-`, `LM-`, or both.
+   - **Admin → Employees**: click **Activate** (new auth users start inactive for safety), then assign each employee to `LEV-`, `LM-`, or both.
    - **Admin → Models / Batteries / Colours / Variants & Prices**: add battery & range variants with **tax-inclusive** Retail & Dealer prices.
    - **Admin → Companies**: add phone, email, bank/UPI details, and customize terms.
 
 ## 3. Backup & How to Restore
 ### Exporting a Backup
 Log in as **admin → Admin → Backup → Export Full Backup (.json)**.
-- Downloads `lucky-billing-backup-YYYY-MM-DD.json` containing all 13 tables.
+- Downloads `lucky-billing-backup-YYYY-MM-DD.json` containing all 14 tables.
 - Updates **Last backup** timestamp and logs a `backup` entry in `audit_log`.
 - Save copies weekly to Google Drive or an external drive.
 
 ### Restoring a Backup (Emergency / New Supabase Project)
+Use `scripts/restore-backup.mjs` to generate a **single atomic transaction** (`BEGIN ... COMMIT`) that restores all 13 tables — including **cancelled bills and their items** — without weakening any RLS policies or triggers for app users:
+```bash
+node scripts/restore-backup.mjs lucky-billing-backup-YYYY-MM-DD.json restore.sql --clear-seed
+```
 1. Create a fresh Supabase project and run `supabase/schema.sql` first.
-2. Recreate the Auth users in **Authentication → Users** (matching the emails in the backup JSON).
-3. Restore tables in dependency order using a local Node/psql script with your Supabase **service_role** key (run **only on your private PC**, never in frontend code or git!):
-   1. `companies` (upsert by `id`)
-   2. `profiles` (upsert by `id` — map to matching Auth user IDs)
-   3. `user_companies`
-   4. `vehicle_models`, `battery_types`, `colours`
-   5. `model_variants`
-   6. `customers`
-   7. `invoices`
-   8. `invoice_items`
-   9. `invoice_vehicle_units`
-   10. `payments`
-   11. `audit_log` (insert-only; do not update existing rows)
-4. Spot-check a few active/cancelled invoice totals and test printing a PDF before handing back to employees.
+2. Recreate the Auth users in **Authentication → Users** (matching the emails/IDs in the backup JSON).
+3. Review `restore.sql`, then run it as the database owner (`postgres`) in **Supabase SQL Editor** or via `psql "$DATABASE_URL" -f restore.sql`.
+   - `--clear-seed` safely aborts if any invoices or customers exist; on an empty fresh DB it clears only the auto-seeded starter UUIDs so the backup's original IDs restore cleanly with intact foreign keys.
+   - Inside that single transaction, only `trg_guard_invoices_update` and `trg_guard_invoice_items_write` are disabled temporarily and **re-enabled before `COMMIT`**. If any row fails, PostgreSQL rolls back everything automatically so guards can never remain disabled.
+4. Spot-check active & cancelled bills, payment balances, and test printing a PDF before handing back to employees.
 
 *(Tip: Supabase's free tier also lets you run `pg_dump` directly via your database connection string in Project Settings → Database.)*
 

@@ -23,7 +23,7 @@ import {
 import { findStateByCode, INDIAN_STATES } from '../lib/states';
 import {
   DEFAULT_TERMS_TEXT,
-  GST_RATE_OPTIONS,
+  LINE_TYPE_LABELS,
   PAYMENT_MODE_LABELS,
   type BatteryType,
   type Colour,
@@ -33,14 +33,18 @@ import {
   type Invoice,
   type InvoiceItem,
   type InvoiceType,
+  type LineItemType,
   type ModelVariant,
   type Payment,
   type PaymentMode,
+  type Product,
+  type ProductCategory,
   type VehicleModel,
   type VehicleUnit,
 } from '../types/database';
 import { MoneyInput } from '../components/MoneyInput';
 import { BrandLogo } from '../components/BrandLogo';
+import { CatalogImage } from '../components/CatalogImage';
 
 const STEPS = [
   'Company',
@@ -66,11 +70,24 @@ function syncUnitsCount(units: VehicleUnit[], qty: number): VehicleUnit[] {
   return [...units, ...Array.from({ length: safeQty - units.length }, emptyUnit)];
 }
 
-function emptyDraftItem(): DraftLineItem {
+function emptyDraftItem(lineType: LineItemType = 'vehicle'): DraftLineItem {
+  const defaultHsn =
+    lineType === 'vehicle'
+      ? '8711'
+      : lineType === 'battery'
+        ? '8507'
+        : lineType === 'charger'
+          ? '8504'
+          : lineType === 'service'
+            ? '9987'
+            : '8714';
   return {
     key: makeKey(),
+    existing_id: null,
+    line_type: lineType,
     model_id: null,
     variant_id: null,
+    product_id: null,
     colour_id: null,
     model_name_snapshot: '',
     old_name_snapshot: '',
@@ -78,14 +95,16 @@ function emptyDraftItem(): DraftLineItem {
     range_label_snapshot: '',
     mileage_snapshot: '',
     colour_name_snapshot: '',
-    hsn_sac_snapshot: '8711',
-    gst_rate_bps: 500,
-    battery_warranty_months_snapshot: 12,
-    charger_warranty_months_snapshot: 12,
+    part_code_snapshot: '',
+    serial_no_snapshot: '',
+    hsn_sac_snapshot: defaultHsn,
+    gst_rate_bps: lineType === 'vehicle' ? 500 : 1800,
+    battery_warranty_months_snapshot: lineType === 'vehicle' ? 12 : 0,
+    charger_warranty_months_snapshot: lineType === 'vehicle' ? 12 : 0,
     qty: 1,
     unit_price_incl_paise: 0,
     discount_paise: 0,
-    units: [emptyUnit()],
+    units: lineType === 'vehicle' ? [emptyUnit()] : [],
   };
 }
 
@@ -107,7 +126,7 @@ export function BillEditorPage() {
   const { id } = useParams<{ id: string }>();
   const isEditing = Boolean(id);
   const navigate = useNavigate();
-  const { companies, activeCompany, setActiveCompanyId } = useAuth();
+  const { companies, activeCompany, setActiveCompanyId, isAdmin } = useAuth();
 
   const [step, setStep] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -119,6 +138,8 @@ export function BillEditorPage() {
   const [batteries, setBatteries] = useState<BatteryType[]>([]);
   const [colours, setColours] = useState<Colour[]>([]);
   const [variants, setVariants] = useState<ModelVariant[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [savedLineById, setSavedLineById] = useState<Record<string, InvoiceItem>>({});
 
   // Existing invoice (when editing)
   const [lockedInvoice, setLockedInvoice] = useState<Invoice | null>(null);
@@ -146,9 +167,13 @@ export function BillEditorPage() {
   const [shipName, setShipName] = useState('');
   const [shipAddress, setShipAddress] = useState('');
 
-  // Step 4: Vehicles
-  const [items, setItems] = useState<DraftLineItem[]>([emptyDraftItem()]);
+  // Step 4: Vehicles / items + whole-bill flat discount + card picker state
+  const [items, setItems] = useState<DraftLineItem[]>([emptyDraftItem('vehicle')]);
+  const [billDiscountPaise, setBillDiscountPaise] = useState(0);
   const [chassisWarnings, setChassisWarnings] = useState<Record<string, boolean>>({});
+  const [pickerTab, setPickerTab] = useState<'vehicles' | 'parts'>('vehicles');
+  const [pickerCategory, setPickerCategory] = useState<'all' | ProductCategory>('all');
+  const [pickerQuery, setPickerQuery] = useState('');
 
   // Step 5: Payments
   const [payments, setPayments] = useState<DraftPayment[]>([]);
@@ -169,17 +194,19 @@ export function BillEditorPage() {
     let alive = true;
     const run = async () => {
       setLoading(true);
-      const [mRes, bRes, cRes, vRes] = await Promise.all([
+      const [mRes, bRes, cRes, vRes, pRes] = await Promise.all([
         supabase.from('vehicle_models').select('*').eq('is_active', true).order('name'),
         supabase.from('battery_types').select('*').eq('is_active', true).order('name'),
         supabase.from('colours').select('*').eq('is_active', true).order('name'),
         supabase.from('model_variants').select('*').eq('is_active', true).order('range_label'),
+        supabase.from('products').select('*').eq('is_active', true).order('name'),
       ]);
       if (!alive) return;
       setModels((mRes.data as VehicleModel[]) ?? []);
       setBatteries((bRes.data as BatteryType[]) ?? []);
       setColours((cRes.data as Colour[]) ?? []);
       setVariants((vRes.data as ModelVariant[]) ?? []);
+      setProducts((pRes.data as Product[]) ?? []);
 
       if (id) {
         const [invRes, itemsRes, unitsRes, payRes] = await Promise.all([
@@ -219,9 +246,15 @@ export function BillEditorPage() {
         setShipAddress(inv.shipped_to_address);
         setTermsText(inv.terms_text);
         setNotes(inv.notes);
+        setBillDiscountPaise(inv.bill_discount_paise ?? 0);
 
         const loadedUnits = (unitsRes.data as VehicleUnit[]) ?? [];
-        const loadedItems = ((itemsRes.data as InvoiceItem[]) ?? []).map((it) => {
+        const rawItems = (itemsRes.data as InvoiceItem[]) ?? [];
+        const savedMap: Record<string, InvoiceItem> = {};
+        for (const it of rawItems) savedMap[it.id] = it;
+        setSavedLineById(savedMap);
+
+        const loadedItems: DraftLineItem[] = rawItems.map((it) => {
           const itemUnits = loadedUnits
             .filter((u) => u.invoice_item_id === it.id)
             .map((u) => ({
@@ -232,8 +265,11 @@ export function BillEditorPage() {
             }));
           return {
             key: it.id,
+            existing_id: it.id,
+            line_type: it.line_type ?? 'vehicle',
             model_id: it.model_id,
             variant_id: it.variant_id,
+            product_id: it.product_id ?? null,
             colour_id: it.colour_id,
             model_name_snapshot: it.model_name_snapshot,
             old_name_snapshot: it.old_name_snapshot,
@@ -241,6 +277,8 @@ export function BillEditorPage() {
             range_label_snapshot: it.range_label_snapshot,
             mileage_snapshot: it.mileage_snapshot ?? '',
             colour_name_snapshot: it.colour_name_snapshot,
+            part_code_snapshot: it.part_code_snapshot ?? '',
+            serial_no_snapshot: it.serial_no_snapshot ?? '',
             hsn_sac_snapshot: it.hsn_sac_snapshot,
             gst_rate_bps: it.gst_rate_bps,
             battery_warranty_months_snapshot: it.battery_warranty_months_snapshot,
@@ -248,7 +286,7 @@ export function BillEditorPage() {
             qty: it.qty,
             unit_price_incl_paise: it.unit_price_incl_paise,
             discount_paise: it.discount_paise,
-            units: syncUnitsCount(itemUnits, it.qty),
+            units: (it.line_type ?? 'vehicle') === 'vehicle' ? syncUnitsCount(itemUnits, it.qty) : [],
           };
         });
         setItems(loadedItems.length > 0 ? loadedItems : [emptyDraftItem()]);
@@ -283,25 +321,26 @@ export function BillEditorPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  // Warn immediately when typed invoice number already exists for this company (incl. cancelled!)
+  // Warn immediately when typed invoice number matches an existing numeric serial for this company (e.g. 42 = 0042)
   useEffect(() => {
     if (isEditing || !selectedCompany || !isValidInvoiceSeq(invoiceSeq)) {
       setDupInvoiceWarning(null);
       return;
     }
-    const fullNumber = `${selectedCompany.invoice_prefix}${invoiceSeq.trim()}`;
+    const trimmed = invoiceSeq.trim();
+    const typedFull = `${selectedCompany.invoice_prefix}${trimmed}`;
     const timer = setTimeout(async () => {
-      const { data } = await supabase
-        .from('invoices')
-        .select('id, status')
-        .eq('company_id', selectedCompany.id)
-        .eq('invoice_number', fullNumber)
-        .maybeSingle();
-      if (data) {
+      const { data, error: rpcErr } = await supabase.rpc('check_invoice_seq_in_use', {
+        p_company_id: selectedCompany.id,
+        p_invoice_number_seq: trimmed,
+      });
+      if (rpcErr) return;
+      const row = Array.isArray(data) ? data[0] : data;
+      if (row) {
         setDupInvoiceWarning(
-          data.status === 'cancelled'
-            ? `${fullNumber} already exists as a CANCELLED bill and cannot be reused.`
-            : `${fullNumber} is already used for ${selectedCompany.name}.`,
+          row.status === 'cancelled'
+            ? `${typedFull} conflicts with cancelled bill ${row.invoice_number} (cancelled numbers cannot be reused).`
+            : `${typedFull} conflicts with existing bill ${row.invoice_number} for ${selectedCompany.name}.`,
         );
       } else {
         setDupInvoiceWarning(null);
@@ -351,11 +390,90 @@ export function BillEditorPage() {
         })),
         supplyType,
         effectivePaymentsSum,
+        billDiscountPaise,
       ),
-    [items, supplyType, effectivePaymentsSum],
+    [items, supplyType, effectivePaymentsSum, billDiscountPaise],
   );
 
   const batteryNameById = (bid: string) => batteries.find((b) => b.id === bid)?.name ?? '';
+
+  const isBlankDraftLine = (it: DraftLineItem) =>
+    !it.existing_id && !it.variant_id && !it.product_id && !it.model_name_snapshot.trim();
+
+  const addVehicleVariantCard = (v: ModelVariant) => {
+    const model = models.find((m) => m.id === v.model_id);
+    if (!model) return;
+    const price = invoiceType === 'dealer' ? v.dealer_price_paise : v.retail_price_paise;
+    const nextLine: DraftLineItem = {
+      key: makeKey(),
+      existing_id: null,
+      line_type: 'vehicle',
+      model_id: model.id,
+      variant_id: v.id,
+      product_id: null,
+      colour_id: null,
+      model_name_snapshot: model.name,
+      old_name_snapshot: model.old_name,
+      battery_name_snapshot: batteryNameById(v.battery_type_id),
+      range_label_snapshot: v.range_label,
+      mileage_snapshot: model.mileage || '',
+      colour_name_snapshot: '',
+      part_code_snapshot: '',
+      serial_no_snapshot: '',
+      hsn_sac_snapshot: model.hsn_code || '8711',
+      gst_rate_bps: model.gst_rate_bps,
+      battery_warranty_months_snapshot: model.battery_warranty_months,
+      charger_warranty_months_snapshot: model.charger_warranty_months,
+      qty: 1,
+      unit_price_incl_paise: price,
+      discount_paise: 0,
+      units: [emptyUnit()],
+    };
+    setItems((prev) => {
+      const cleaned = prev.length === 1 && isBlankDraftLine(prev[0]) ? [] : prev;
+      return [...cleaned, nextLine];
+    });
+  };
+
+  const addProductCard = (prod: Product) => {
+    const price = invoiceType === 'dealer' ? prod.dealer_price_paise : prod.retail_price_paise;
+    setItems((prev) => {
+      const cleaned = prev.length === 1 && isBlankDraftLine(prev[0]) ? [] : prev;
+      // For spare parts & accessories, tapping again increments qty on the non-saved line
+      if (prod.category !== 'battery') {
+        const idx = cleaned.findIndex((it) => !it.existing_id && it.product_id === prod.id);
+        if (idx >= 0) {
+          return cleaned.map((it, i) => (i === idx ? { ...it, qty: it.qty + 1 } : it));
+        }
+      }
+      const nextLine: DraftLineItem = {
+        key: makeKey(),
+        existing_id: null,
+        line_type: prod.category,
+        model_id: null,
+        variant_id: null,
+        product_id: prod.id,
+        colour_id: null,
+        model_name_snapshot: prod.name,
+        old_name_snapshot: '',
+        battery_name_snapshot: '',
+        range_label_snapshot: '',
+        mileage_snapshot: '',
+        colour_name_snapshot: '',
+        part_code_snapshot: prod.part_code || '',
+        serial_no_snapshot: '',
+        hsn_sac_snapshot: prod.hsn_code,
+        gst_rate_bps: prod.gst_rate_bps,
+        battery_warranty_months_snapshot: prod.warranty_months ?? 0,
+        charger_warranty_months_snapshot: 0,
+        qty: 1,
+        unit_price_incl_paise: price,
+        discount_paise: 0,
+        units: [],
+      };
+      return [...cleaned, nextLine];
+    });
+  };
 
   const updateItem = (key: string, patch: Partial<DraftLineItem>) => {
     setItems((prev) => prev.map((it) => (it.key === key ? { ...it, ...patch } : it)));
@@ -402,6 +520,36 @@ export function BillEditorPage() {
     updateItem(key, {
       colour_id: col ? col.id : null,
       colour_name_snapshot: col ? col.name : '',
+    });
+  };
+
+  const selectProduct = (key: string, productId: string) => {
+    const prod = products.find((p) => p.id === productId);
+    if (!prod) {
+      updateItem(key, {
+        product_id: null,
+        model_name_snapshot: '',
+        part_code_snapshot: '',
+        unit_price_incl_paise: 0,
+      });
+      return;
+    }
+    const price = invoiceType === 'dealer' ? prod.dealer_price_paise : prod.retail_price_paise;
+    updateItem(key, {
+      line_type: prod.category,
+      product_id: prod.id,
+      model_id: null,
+      variant_id: null,
+      colour_id: null,
+      model_name_snapshot: prod.name,
+      part_code_snapshot: prod.part_code || '',
+      hsn_sac_snapshot: prod.hsn_code,
+      gst_rate_bps: prod.gst_rate_bps,
+      battery_warranty_months_snapshot: prod.warranty_months ?? 0,
+      charger_warranty_months_snapshot: 0,
+      unit_price_incl_paise: price,
+      serial_no_snapshot: prod.category === 'battery' ? '' : '',
+      units: [],
     });
   };
 
@@ -453,12 +601,23 @@ export function BillEditorPage() {
       const seen = new Set<string>();
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
-        if (!it.model_name_snapshot.trim()) return `Line ${i + 1}: Select or enter a model name.`;
-        if (it.qty <= 0) return `Line ${i + 1}: Quantity must be at least 1.`;
-        if (it.discount_paise > it.qty * it.unit_price_incl_paise) {
-          return `Line ${i + 1}: Discount cannot exceed line amount.`;
+        const isExisting = Boolean(it.existing_id);
+        if (!isExisting) {
+          if (it.line_type === 'vehicle' && !it.variant_id) {
+            return `Line ${i + 1}: Select a vehicle model and variant from the catalogue.`;
+          }
+          if (it.line_type !== 'vehicle' && !it.product_id) {
+            return `Line ${i + 1}: Select a ${LINE_TYPE_LABELS[it.line_type].toLowerCase()} from the catalogue.`;
+          }
         }
-        if (invoiceType === 'retail') {
+        if (it.qty <= 0) return `Line ${i + 1}: Quantity must be at least 1.`;
+        if (it.unit_price_incl_paise <= 0) {
+          return `Line ${i + 1}: ${invoiceType} price is missing or ₹0 in catalogue. Ask admin to set it.`;
+        }
+        if (it.discount_paise > it.qty * it.unit_price_incl_paise) {
+          return `Line ${i + 1}: Discount cannot exceed line total.`;
+        }
+        if (it.line_type === 'vehicle' && invoiceType === 'retail') {
           const unitArr = syncUnitsCount(it.units, it.qty);
           for (let u = 0; u < unitArr.length; u++) {
             const un = unitArr[u];
@@ -472,14 +631,28 @@ export function BillEditorPage() {
           }
         }
       }
+      const subtotalAfterItemDisc = items.reduce(
+        (s, it) => s + Math.max(0, it.qty * it.unit_price_incl_paise - it.discount_paise),
+        0,
+      );
+      if (billDiscountPaise > subtotalAfterItemDisc) {
+        return 'Whole-bill discount cannot exceed subtotal after item discounts.';
+      }
     }
     if (s === 4) {
-      if (!isEditing || replacePaymentsOnEdit) {
+      if (!isEditing || (isAdmin && replacePaymentsOnEdit)) {
+        let totalPay = 0;
         for (let i = 0; i < payments.length; i++) {
           const p = payments[i];
           const amt = p.mode === 'bajaj_finance' ? p.down_payment_paise + p.financed_amount_paise : p.amount_paise;
           if (amt <= 0) return `Payment ${i + 1}: Amount must be greater than ₹0 (or remove the row).`;
+          totalPay += amt;
         }
+        if (totalPay > calc.grand_total_paise) {
+          return `Total payments (${formatINR(totalPay)}) cannot exceed bill total (${formatINR(calc.grand_total_paise)}).`;
+        }
+      } else if (effectivePaymentsSum > calc.grand_total_paise) {
+        return `Bill total (${formatINR(calc.grand_total_paise)}) cannot be lower than already paid amount (${formatINR(effectivePaymentsSum)}).`;
       }
     }
     return null;
@@ -521,24 +694,16 @@ export function BillEditorPage() {
     };
 
     const itemsPayload = items.map((it) => ({
-      model_id: it.model_id,
-      variant_id: it.variant_id,
-      colour_id: it.colour_id,
-      model_name_snapshot: it.model_name_snapshot.trim(),
-      old_name_snapshot: it.old_name_snapshot.trim(),
-      battery_name_snapshot: it.battery_name_snapshot.trim(),
-      range_label_snapshot: it.range_label_snapshot.trim(),
-      mileage_snapshot: it.mileage_snapshot.trim(),
-      colour_name_snapshot: it.colour_name_snapshot.trim(),
-      hsn_sac_snapshot: it.hsn_sac_snapshot.trim() || '8711',
-      gst_rate_bps: it.gst_rate_bps,
-      battery_warranty_months_snapshot: it.battery_warranty_months_snapshot,
-      charger_warranty_months_snapshot: it.charger_warranty_months_snapshot,
+      ...(it.existing_id ? { id: it.existing_id } : {}),
+      line_type: it.line_type,
+      variant_id: it.line_type === 'vehicle' ? it.variant_id : null,
+      product_id: it.line_type !== 'vehicle' ? it.product_id : null,
+      colour_id: it.line_type === 'vehicle' ? it.colour_id : null,
+      serial_no_snapshot: it.line_type === 'battery' ? it.serial_no_snapshot.trim() : '',
       qty: it.qty,
-      unit_price_incl_paise: it.unit_price_incl_paise,
       discount_paise: it.discount_paise,
       units:
-        invoiceType === 'retail'
+        it.line_type === 'vehicle' && invoiceType === 'retail'
           ? syncUnitsCount(it.units, it.qty).map((u) => ({
               chassis_no: u.chassis_no.trim().toUpperCase(),
               motor_no: u.motor_no.trim(),
@@ -549,7 +714,7 @@ export function BillEditorPage() {
     }));
 
     const paymentsPayload =
-      isEditing && !replacePaymentsOnEdit
+      isEditing && (!isAdmin || !replacePaymentsOnEdit)
         ? null
         : payments.map((p) => {
             const amt =
@@ -578,6 +743,7 @@ export function BillEditorPage() {
           p_notes: notes.trim(),
           p_items: itemsPayload,
           p_payments: paymentsPayload,
+          p_bill_discount_paise: billDiscountPaise,
         })
       : await supabase.rpc('create_invoice', {
           p_company_id: selectedCompany!.id,
@@ -589,6 +755,7 @@ export function BillEditorPage() {
           p_notes: notes.trim(),
           p_items: itemsPayload,
           p_payments: paymentsPayload ?? [],
+          p_bill_discount_paise: billDiscountPaise,
         });
 
     setSaving(false);
@@ -761,14 +928,41 @@ export function BillEditorPage() {
                     setInvoiceType(t);
                     setItems((prev) =>
                       prev.map((it) => {
-                        if (!it.variant_id) return it;
-                        const v = variants.find((x) => x.id === it.variant_id);
-                        if (!v) return it;
-                        return {
-                          ...it,
-                          unit_price_incl_paise:
-                            t === 'dealer' ? v.dealer_price_paise : v.retail_price_paise,
-                        };
+                        // Existing line returning to the bill's original saved type restores its saved price
+                        if (it.existing_id && lockedInvoice && t === lockedInvoice.invoice_type) {
+                          const saved = savedLineById[it.existing_id];
+                          if (saved) {
+                            return {
+                              ...it,
+                              unit_price_incl_paise: saved.unit_price_incl_paise,
+                              gst_rate_bps: saved.gst_rate_bps,
+                              hsn_sac_snapshot: saved.hsn_sac_snapshot,
+                              battery_warranty_months_snapshot: saved.battery_warranty_months_snapshot,
+                              charger_warranty_months_snapshot: saved.charger_warranty_months_snapshot,
+                            };
+                          }
+                        }
+                        if (it.variant_id) {
+                          const v = variants.find((x) => x.id === it.variant_id);
+                          if (!v) return it;
+                          return {
+                            ...it,
+                            unit_price_incl_paise:
+                              t === 'dealer' ? v.dealer_price_paise : v.retail_price_paise,
+                          };
+                        }
+                        if (it.product_id) {
+                          const p = products.find((x) => x.id === it.product_id);
+                          if (!p) return it;
+                          return {
+                            ...it,
+                            unit_price_incl_paise:
+                              t === 'dealer' ? p.dealer_price_paise : p.retail_price_paise,
+                            gst_rate_bps: p.gst_rate_bps,
+                            hsn_sac_snapshot: p.hsn_code,
+                          };
+                        }
+                        return it;
                       }),
                     );
                   }}
@@ -934,34 +1128,241 @@ export function BillEditorPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-extrabold uppercase tracking-wide text-[#007050]">
-                Vehicles ({invoiceType.toUpperCase()} · {supplyType === 'intra' ? 'CGST+SGST' : 'IGST'})
+                Items ({invoiceType.toUpperCase()} · {supplyType === 'intra' ? 'CGST+SGST' : 'IGST'})
               </h2>
-              <p className="text-xs text-slate-600">Prices include GST. No minimum quantity.</p>
+              <p className="text-xs text-slate-600">
+                Tap a card to add it. Price, GST % &amp; HSN come from the Admin catalogue (read-only).
+                {isEditing && lockedInvoice && invoiceType === lockedInvoice.invoice_type
+                  ? ' Existing lines keep their saved price; edit quantity & discount only.'
+                  : ''}
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={() => setItems((prev) => [...prev, emptyDraftItem()])}
-              className="inline-flex items-center gap-1 rounded-xl bg-[#E6F6F0] px-3 py-1.5 text-xs font-bold text-[#007050]"
-            >
-              <Plus className="h-4 w-4" /> Add Vehicle Line
-            </button>
+          </div>
+
+          {/* Tap-to-add Catalogue Card Picker */}
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-3">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1">
+                <button
+                  type="button"
+                  onClick={() => setPickerTab('vehicles')}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+                    pickerTab === 'vehicles' ? 'bg-[#00A070] text-white' : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  Vehicles
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPickerTab('parts')}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold transition-colors ${
+                    pickerTab === 'parts' ? 'bg-[#1090D0] text-white' : 'text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  Parts &amp; Accessories
+                </button>
+              </div>
+
+              <div className="relative w-full sm:w-64">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="search"
+                  value={pickerQuery}
+                  onChange={(e) => setPickerQuery(e.target.value)}
+                  placeholder={pickerTab === 'vehicles' ? 'Search model or range…' : 'Search part, code, HSN…'}
+                  className="w-full rounded-xl border border-slate-300 bg-white py-1.5 pr-3 pl-9 text-xs sm:text-sm"
+                />
+              </div>
+            </div>
+
+            {pickerTab === 'parts' && (
+              <div className="flex flex-wrap gap-1.5">
+                {(['all', 'spare_part', 'accessory', 'battery'] as const).map((cat) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setPickerCategory(cat)}
+                    className={`rounded-lg px-2.5 py-1 text-[11px] font-bold ${
+                      pickerCategory === cat
+                        ? 'bg-[#101020] text-white'
+                        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {cat === 'all' ? 'All' : LINE_TYPE_LABELS[cat]}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {pickerTab === 'vehicles' ? (
+              (() => {
+                const q = pickerQuery.trim().toLowerCase();
+                const cards = variants
+                  .map((v) => {
+                    const model = models.find((m) => m.id === v.model_id);
+                    return model ? { v, model, bat: batteryNameById(v.battery_type_id) } : null;
+                  })
+                  .filter((x): x is { v: ModelVariant; model: VehicleModel; bat: string } => {
+                    if (!x) return false;
+                    if (!q) return true;
+                    return (
+                      x.model.name.toLowerCase().includes(q) ||
+                      x.model.old_name.toLowerCase().includes(q) ||
+                      x.bat.toLowerCase().includes(q) ||
+                      x.v.range_label.toLowerCase().includes(q)
+                    );
+                  });
+                if (cards.length === 0) {
+                  return (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+                      No active vehicle variants match. Ask Admin to add variants &amp; prices.
+                    </div>
+                  );
+                }
+                return (
+                  <div className="grid max-h-[340px] grid-cols-2 gap-2.5 overflow-y-auto pr-0.5 sm:grid-cols-3 lg:grid-cols-4">
+                    {cards.map(({ v, model, bat }) => {
+                      const price = invoiceType === 'dealer' ? v.dealer_price_paise : v.retail_price_paise;
+                      const countOnBill = items
+                        .filter((it) => it.variant_id === v.id)
+                        .reduce((s, it) => s + it.qty, 0);
+                      return (
+                        <button
+                          key={v.id}
+                          type="button"
+                          onClick={() => addVehicleVariantCard(v)}
+                          className="group relative flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white p-2 text-left transition-all hover:border-[#00A070] hover:shadow-sm active:scale-[0.98]"
+                        >
+                          {countOnBill > 0 && (
+                            <span className="absolute top-1.5 right-1.5 z-10 rounded-full bg-[#00A070] px-1.5 py-0.5 text-[10px] font-bold text-white shadow-xs">
+                              {countOnBill} added
+                            </span>
+                          )}
+                          <CatalogImage
+                            path={model.image_url}
+                            alt={model.name}
+                            className="h-24 w-full rounded-lg border border-slate-100 bg-slate-50 object-cover"
+                          />
+                          <div className="mt-2 line-clamp-1 text-xs font-extrabold text-[#101020]">
+                            {model.name}
+                          </div>
+                          <div className="line-clamp-1 text-[10.5px] text-slate-500">
+                            {[bat, v.range_label].filter(Boolean).join(' · ')}
+                          </div>
+                          <div className="mt-1 text-xs font-black tabular-nums text-[#007050]">
+                            {price > 0 ? formatINR(price, { showDecimals: false }) : 'Price not set'}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()
+            ) : (
+              (() => {
+                const q = pickerQuery.trim().toLowerCase();
+                const cards = products.filter((p) => {
+                  if (pickerCategory !== 'all' && p.category !== pickerCategory) return false;
+                  if (!q) return true;
+                  return (
+                    p.name.toLowerCase().includes(q) ||
+                    p.part_code.toLowerCase().includes(q) ||
+                    p.hsn_code.toLowerCase().includes(q)
+                  );
+                });
+                if (cards.length === 0) {
+                  return (
+                    <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+                      No active parts or accessories match. Ask Admin to add items in Spare Parts &amp; Accessories.
+                    </div>
+                  );
+                }
+                return (
+                  <div className="grid max-h-[340px] grid-cols-2 gap-2.5 overflow-y-auto pr-0.5 sm:grid-cols-3 lg:grid-cols-4">
+                    {cards.map((p) => {
+                      const price = invoiceType === 'dealer' ? p.dealer_price_paise : p.retail_price_paise;
+                      const countOnBill = items
+                        .filter((it) => it.product_id === p.id)
+                        .reduce((s, it) => s + it.qty, 0);
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => addProductCard(p)}
+                          className="group relative flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white p-2 text-left transition-all hover:border-[#1090D0] hover:shadow-sm active:scale-[0.98]"
+                        >
+                          {countOnBill > 0 && (
+                            <span className="absolute top-1.5 right-1.5 z-10 rounded-full bg-[#1090D0] px-1.5 py-0.5 text-[10px] font-bold text-white shadow-xs">
+                              {countOnBill} added
+                            </span>
+                          )}
+                          <CatalogImage
+                            path={p.image_url}
+                            alt={p.name}
+                            className="h-24 w-full rounded-lg border border-slate-100 bg-slate-50 object-cover"
+                          />
+                          <div className="mt-2 line-clamp-1 text-xs font-extrabold text-[#101020]">
+                            {p.name}
+                          </div>
+                          <div className="line-clamp-1 text-[10.5px] text-slate-500">
+                            {LINE_TYPE_LABELS[p.category]}{p.part_code ? ` · ${p.part_code}` : ''}
+                          </div>
+                          <div className="mt-1 text-xs font-black tabular-nums text-[#006AA8]">
+                            {price > 0 ? formatINR(price, { showDecimals: false }) : 'Price not set'}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })()
+            )}
           </div>
 
           <div className="space-y-4">
+            <div className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+              Selected Items on Bill ({items.filter((it) => !isBlankDraftLine(it)).length})
+            </div>
             {items.map((item, idx) => {
               const lineCalc = calc.items[idx];
+              const isVehicle = item.line_type === 'vehicle';
+              const isProductCat =
+                item.line_type === 'spare_part' ||
+                item.line_type === 'accessory' ||
+                item.line_type === 'battery';
+              const isExisting = Boolean(item.existing_id);
+              const lockSavedCatalog = isExisting && lockedInvoice?.invoice_type === invoiceType;
               const modelVariants = variants.filter((v) => v.model_id === item.model_id);
+              const categoryProducts = isProductCat
+                ? products.filter((p) => p.category === (item.line_type as ProductCategory))
+                : [];
+              const selectedModel = models.find((m) => m.id === item.model_id);
+              const selectedProduct = products.find((p) => p.id === item.product_id);
               const unitArr = syncUnitsCount(item.units, item.qty);
 
               return (
                 <div key={item.key} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 sm:p-4">
-                  <div className="mb-2 flex items-center justify-between">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#101020]">
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#101020] text-[10px] text-white">
-                        {idx + 1}
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {(selectedModel?.image_url || selectedProduct?.image_url) && (
+                        <CatalogImage
+                          path={isVehicle ? selectedModel?.image_url : selectedProduct?.image_url}
+                          alt={item.model_name_snapshot || LINE_TYPE_LABELS[item.line_type]}
+                          className="h-8 w-8 rounded-lg border border-slate-200 bg-white object-cover"
+                        />
+                      )}
+                      <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-[#101020]">
+                        <span className="flex h-5 w-5 items-center justify-center rounded-full bg-[#101020] text-[10px] text-white">
+                          {idx + 1}
+                        </span>
+                        {LINE_TYPE_LABELS[item.line_type]} Line
+                        {lockSavedCatalog && (
+                          <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-bold text-slate-700">
+                            Saved price locked
+                          </span>
+                        )}
                       </span>
-                      Vehicle Line
-                    </span>
+                    </div>
                     {items.length > 1 && (
                       <button
                         type="button"
@@ -974,59 +1375,113 @@ export function BillEditorPage() {
                   </div>
 
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-700">Model *</label>
-                      <select
-                        value={item.model_id ?? ''}
-                        onChange={(e) => selectModel(item.key, e.target.value)}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm font-medium"
-                      >
-                        <option value="">Select model…</option>
-                        {models.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.name}{m.old_name ? ` (${m.old_name})` : ''}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
+                    {isVehicle ? (
+                      <>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold text-slate-700">Model *</label>
+                          {isExisting ? (
+                            <div className="rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-sm font-bold text-slate-800">
+                              {item.model_name_snapshot}
+                            </div>
+                          ) : (
+                            <select
+                              value={item.model_id ?? ''}
+                              onChange={(e) => selectModel(item.key, e.target.value)}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm font-medium"
+                            >
+                              <option value="">Select model…</option>
+                              {models.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name}{m.old_name ? ` (${m.old_name})` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
 
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                        Variant (Battery + Range)
-                      </label>
-                      <select
-                        value={item.variant_id ?? ''}
-                        onChange={(e) => selectVariant(item.key, e.target.value)}
-                        disabled={!item.model_id || modelVariants.length === 0}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm disabled:bg-slate-100"
-                      >
-                        <option value="">
-                          {modelVariants.length === 0 ? 'No variants — enter price' : 'Select variant…'}
-                        </option>
-                        {modelVariants.map((v) => {
-                          const p = invoiceType === 'dealer' ? v.dealer_price_paise : v.retail_price_paise;
-                          return (
-                            <option key={v.id} value={v.id}>
-                              {batteryNameById(v.battery_type_id)} · {v.range_label} — {formatINR(p, { showDecimals: false })}
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                            Variant (Battery + Range) *
+                          </label>
+                          {isExisting ? (
+                            <div className="rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-sm text-slate-800">
+                              {[item.battery_name_snapshot, item.range_label_snapshot].filter(Boolean).join(' · ') || '—'}
+                            </div>
+                          ) : (
+                            <select
+                              value={item.variant_id ?? ''}
+                              onChange={(e) => selectVariant(item.key, e.target.value)}
+                              disabled={!item.model_id || modelVariants.length === 0}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm disabled:bg-slate-100"
+                            >
+                              <option value="">
+                                {modelVariants.length === 0 ? 'No variants — ask Admin' : 'Select variant…'}
+                              </option>
+                              {modelVariants.map((v) => {
+                                const p = invoiceType === 'dealer' ? v.dealer_price_paise : v.retail_price_paise;
+                                return (
+                                  <option key={v.id} value={v.id}>
+                                    {batteryNameById(v.battery_type_id)} · {v.range_label} — {formatINR(p, { showDecimals: false })}
+                                  </option>
+                                );
+                              })}
+                            </select>
+                          )}
+                        </div>
+
+                        <div>
+                          <label className="mb-1 block text-[11px] font-bold text-slate-700">Colour</label>
+                          {isExisting ? (
+                            <div className="rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-sm text-slate-800">
+                              {item.colour_name_snapshot || '—'}
+                            </div>
+                          ) : (
+                            <select
+                              value={item.colour_id ?? ''}
+                              onChange={(e) => selectColour(item.key, e.target.value)}
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm"
+                            >
+                              <option value="">Select colour…</option>
+                              {colours.map((c) => (
+                                <option key={c.id} value={c.id}>{c.name}</option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+                      </>
+                    ) : (
+                      <div className="sm:col-span-2 lg:col-span-3">
+                        <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                          {LINE_TYPE_LABELS[item.line_type]} (from Catalogue) *
+                        </label>
+                        {isExisting ? (
+                          <div className="rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-sm font-bold text-slate-800">
+                            {item.model_name_snapshot}
+                            {item.part_code_snapshot ? ` · ${item.part_code_snapshot}` : ''}
+                          </div>
+                        ) : (
+                          <select
+                            value={item.product_id ?? ''}
+                            onChange={(e) => selectProduct(item.key, e.target.value)}
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm font-medium"
+                          >
+                            <option value="">
+                              {categoryProducts.length === 0
+                                ? `No active ${LINE_TYPE_LABELS[item.line_type].toLowerCase()}s — ask Admin to add`
+                                : `Select ${LINE_TYPE_LABELS[item.line_type].toLowerCase()}…`}
                             </option>
-                          );
-                        })}
-                      </select>
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-700">Colour</label>
-                      <select
-                        value={item.colour_id ?? ''}
-                        onChange={(e) => selectColour(item.key, e.target.value)}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm"
-                      >
-                        <option value="">Select colour…</option>
-                        {colours.map((c) => (
-                          <option key={c.id} value={c.id}>{c.name}</option>
-                        ))}
-                      </select>
-                    </div>
+                            {categoryProducts.map((p) => {
+                              const pr = invoiceType === 'dealer' ? p.dealer_price_paise : p.retail_price_paise;
+                              return (
+                                <option key={p.id} value={p.id}>
+                                  {p.name}{p.part_code ? ` (${p.part_code})` : ''} — {formatINR(pr, { showDecimals: false })}
+                                </option>
+                              );
+                            })}
+                          </select>
+                        )}
+                      </div>
+                    )}
 
                     <div>
                       <label className="mb-1 block text-[11px] font-bold text-slate-700">Quantity *</label>
@@ -1037,7 +1492,10 @@ export function BillEditorPage() {
                         value={item.qty}
                         onChange={(e) => {
                           const q = Math.max(1, Math.trunc(Number(e.target.value) || 1));
-                          updateItem(item.key, { qty: q, units: syncUnitsCount(item.units, q) });
+                          updateItem(item.key, {
+                            qty: q,
+                            units: isVehicle ? syncUnitsCount(item.units, q) : [],
+                          });
                         }}
                         className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-bold tabular-nums"
                       />
@@ -1045,17 +1503,18 @@ export function BillEditorPage() {
 
                     <div>
                       <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                        Price (incl. GST)
+                        Price (incl. GST · Admin-set)
                       </label>
-                      <MoneyInput
-                        valuePaise={item.unit_price_incl_paise}
-                        onChangePaise={(p) => updateItem(item.key, { unit_price_incl_paise: p })}
-                      />
+                      <div className="rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-sm font-extrabold text-[#101020] tabular-nums">
+                        {item.unit_price_incl_paise > 0
+                          ? formatINR(item.unit_price_incl_paise)
+                          : '— (missing/₹0)'}
+                      </div>
                     </div>
 
                     <div>
                       <label className="mb-1 block text-[11px] font-bold text-slate-700">
-                        Discount (₹)
+                        Line Discount (₹)
                       </label>
                       <MoneyInput
                         valuePaise={item.discount_paise}
@@ -1063,36 +1522,36 @@ export function BillEditorPage() {
                       />
                     </div>
 
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-700">Mileage</label>
-                      <input
-                        value={item.mileage_snapshot}
-                        onChange={(e) => updateItem(item.key, { mileage_snapshot: e.target.value })}
-                        placeholder="e.g. 80 km/charge"
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
-                      />
-                    </div>
+                    {item.line_type === 'battery' && (
+                      <div>
+                        <label className="mb-1 block text-[11px] font-bold text-slate-700">
+                          Battery Serial No. (optional)
+                        </label>
+                        <input
+                          value={item.serial_no_snapshot}
+                          onChange={(e) => updateItem(item.key, { serial_no_snapshot: e.target.value })}
+                          placeholder="Optional serial"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm"
+                        />
+                      </div>
+                    )}
 
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-700">HSN</label>
-                      <input
-                        value={item.hsn_sac_snapshot}
-                        onChange={(e) => updateItem(item.key, { hsn_sac_snapshot: e.target.value })}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="mb-1 block text-[11px] font-bold text-slate-700">GST %</label>
-                      <select
-                        value={item.gst_rate_bps}
-                        onChange={(e) => updateItem(item.key, { gst_rate_bps: Number(e.target.value) })}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm font-bold"
-                      >
-                        {GST_RATE_OPTIONS.map((o) => (
-                          <option key={o.bps} value={o.bps}>{formatGstBps(o.bps)}</option>
-                        ))}
-                      </select>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700 sm:col-span-2">
+                      <span>HSN: <strong className="font-mono">{item.hsn_sac_snapshot || '—'}</strong></span>
+                      <span>GST: <strong>{formatGstBps(item.gst_rate_bps)}</strong></span>
+                      {isVehicle ? (
+                        <>
+                          {item.mileage_snapshot && <span>Mileage: <strong>{item.mileage_snapshot}</strong></span>}
+                          <span>War: <strong>Bat {item.battery_warranty_months_snapshot}m · Chg {item.charger_warranty_months_snapshot}m</strong></span>
+                        </>
+                      ) : (
+                        <>
+                          {item.part_code_snapshot && <span>Code: <strong className="font-mono">{item.part_code_snapshot}</strong></span>}
+                          {item.battery_warranty_months_snapshot > 0 && (
+                            <span>Warranty: <strong>{item.battery_warranty_months_snapshot} mo</strong></span>
+                          )}
+                        </>
+                      )}
                     </div>
                   </div>
 
@@ -1100,6 +1559,9 @@ export function BillEditorPage() {
                   {lineCalc && (
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-[11px] tabular-nums">
                       <span className="text-slate-600">
+                        {lineCalc.bill_discount_share_paise > 0 && (
+                          <>Bill Disc Share: <strong>−{formatINR(lineCalc.bill_discount_share_paise)}</strong> · </>
+                        )}
                         Taxable: <strong>{formatINR(lineCalc.taxable_paise)}</strong> ·{' '}
                         {supplyType === 'intra'
                           ? `CGST: ${formatINR(lineCalc.cgst_paise)} · SGST: ${formatINR(lineCalc.sgst_paise)}`
@@ -1111,8 +1573,8 @@ export function BillEditorPage() {
                     </div>
                   )}
 
-                  {/* Per-unit serial numbers (MANDATORY for RETAIL) */}
-                  {invoiceType === 'retail' && (
+                  {/* Per-unit serial numbers (MANDATORY only for VEHICLE lines on RETAIL bills) */}
+                  {isVehicle && invoiceType === 'retail' && (
                     <div className="mt-3 space-y-2 border-t border-slate-200 pt-3">
                       <div className="text-[11px] font-extrabold uppercase tracking-wide text-[#007050]">
                         Unit Serial Numbers (Required — {unitArr.length} set{unitArr.length > 1 ? 's' : ''})
@@ -1184,6 +1646,37 @@ export function BillEditorPage() {
               );
             })}
           </div>
+
+          {/* Whole-bill flat ₹ discount & live round-off summary */}
+          <div className="mt-4 flex flex-col gap-3 rounded-xl border-2 border-[#00A070]/30 bg-[#E6F6F0]/40 p-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-3">
+              <label htmlFor="wizard-bill-discount" className="text-xs font-extrabold uppercase tracking-wide text-[#007050]">
+                Whole-Bill Flat Discount (₹)
+              </label>
+              <div className="w-36">
+                <MoneyInput
+                  id="wizard-bill-discount"
+                  valuePaise={billDiscountPaise}
+                  onChangePaise={setBillDiscountPaise}
+                />
+              </div>
+              <span className="text-[11px] text-slate-600">
+                Split proportionally across all lines for exact GST.
+              </span>
+            </div>
+            <div className="text-right text-xs tabular-nums">
+              <div className="text-slate-600">
+                Subtotal: <strong>{formatINR(calc.subtotal_incl_paise)}</strong> · Round Off:{' '}
+                <strong>
+                  {calc.round_off_paise >= 0 ? '+' : ''}
+                  {formatINR(calc.round_off_paise)}
+                </strong>
+              </div>
+              <div className="text-base font-black text-[#101020]">
+                Grand Total: {formatINR(calc.grand_total_paise, { showDecimals: false })}
+              </div>
+            </div>
+          </div>
         </section>
       )}
 
@@ -1199,7 +1692,7 @@ export function BillEditorPage() {
                 Grand Total: <strong>{formatINR(calc.grand_total_paise)}</strong> · Add one or more payments (or leave empty for full balance due).
               </p>
             </div>
-            {(!isEditing || replacePaymentsOnEdit) && (
+            {(!isEditing || (isAdmin && replacePaymentsOnEdit)) && (
               <div className="flex flex-wrap gap-1.5">
                 {(['cash', 'upi', 'bajaj_finance', 'advance'] as PaymentMode[]).map((m) => (
                   <button
@@ -1220,25 +1713,30 @@ export function BillEditorPage() {
             )}
           </div>
 
-          {isEditing && !replacePaymentsOnEdit && (
+          {isEditing && (!isAdmin || !replacePaymentsOnEdit) && (
             <div className="rounded-xl border border-[#1090D0]/40 bg-[#E6F4FC] p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span>
                   Keeping <strong>{existingPayments.length}</strong> recorded payment(s) totaling{' '}
-                  <strong>{formatINR(effectivePaymentsSum)}</strong>. Use <em>Record Payment</em> on the bill view to add later payments.
+                  <strong>{formatINR(effectivePaymentsSum)}</strong>.{' '}
+                  {isAdmin
+                    ? 'Use Record Payment on the bill view to add later payments.'
+                    : 'Only admin can edit or remove recorded payments. Use Record Payment on the bill view to add new payments.'}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setReplacePaymentsOnEdit(true)}
-                  className="font-bold text-[#006AA8] underline"
-                >
-                  Edit payments instead
-                </button>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setReplacePaymentsOnEdit(true)}
+                    className="font-bold text-[#006AA8] underline"
+                  >
+                    Edit payments instead
+                  </button>
+                )}
               </div>
             </div>
           )}
 
-          {(!isEditing || replacePaymentsOnEdit) && (
+          {(!isEditing || (isAdmin && replacePaymentsOnEdit)) && (
             <div className="space-y-3">
               {payments.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-xs text-slate-500">
@@ -1440,6 +1938,13 @@ export function BillEditorPage() {
             </div>
 
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm space-y-1">
+              <div className="flex justify-between text-xs"><span>Items Total (incl. GST)</span><span className="tabular-nums font-semibold">{formatINR(calc.items_gross_paise)}</span></div>
+              {calc.items_discount_paise > 0 && (
+                <div className="flex justify-between text-xs text-amber-800"><span>Line Discounts</span><span className="tabular-nums font-semibold">−{formatINR(calc.items_discount_paise)}</span></div>
+              )}
+              {calc.bill_discount_paise > 0 && (
+                <div className="flex justify-between text-xs text-amber-800"><span>Whole-Bill Discount</span><span className="tabular-nums font-semibold">−{formatINR(calc.bill_discount_paise)}</span></div>
+              )}
               <div className="flex justify-between text-xs"><span>Taxable Value</span><span className="tabular-nums font-semibold">{formatINR(calc.taxable_total_paise)}</span></div>
               {supplyType === 'intra' ? (
                 <>
@@ -1449,9 +1954,16 @@ export function BillEditorPage() {
               ) : (
                 <div className="flex justify-between text-xs"><span>IGST</span><span className="tabular-nums">{formatINR(calc.igst_total_paise)}</span></div>
               )}
+              <div className="flex justify-between text-xs">
+                <span>Round Off</span>
+                <span className="tabular-nums">
+                  {calc.round_off_paise >= 0 ? '+' : ''}
+                  {formatINR(calc.round_off_paise)}
+                </span>
+              </div>
               <div className="flex justify-between border-t border-slate-300 pt-1 text-base font-black">
                 <span>Grand Total</span>
-                <span className="tabular-nums">{formatINR(calc.grand_total_paise)}</span>
+                <span className="tabular-nums">{formatINR(calc.grand_total_paise, { showDecimals: false })}</span>
               </div>
               <div className="text-[11px] text-slate-600">{amountInWordsINR(calc.grand_total_paise)}</div>
               <div className="flex justify-between border-t border-slate-200 pt-1 text-xs">

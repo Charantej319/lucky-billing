@@ -169,14 +169,18 @@ export function BillViewPage() {
 
   const uniqueWarranties = Array.from(
     new Map(
-      items.map((it) => [
-        it.model_name_snapshot,
-        {
-          model: it.model_name_snapshot,
-          bat: it.battery_warranty_months_snapshot,
-          chg: it.charger_warranty_months_snapshot,
-        },
-      ]),
+      items
+        .filter((it) => it.battery_warranty_months_snapshot > 0 || it.charger_warranty_months_snapshot > 0)
+        .map((it) => {
+          const isVehicle = (it.line_type ?? 'vehicle') === 'vehicle';
+          const text = isVehicle
+            ? `Battery ${it.battery_warranty_months_snapshot} months, Charger ${it.charger_warranty_months_snapshot} months`
+            : `Warranty ${it.battery_warranty_months_snapshot} months`;
+          return [
+            `${it.model_name_snapshot}|${text}`,
+            { model: it.model_name_snapshot, text },
+          ];
+        }),
     ).values(),
   );
 
@@ -280,8 +284,20 @@ export function BillViewPage() {
         </div>
       )}
 
-      {/* On-screen & Browser Print A4 Sheet */}
-      <article className="a4-sheet relative mx-auto max-w-[210mm] overflow-hidden rounded-xl border border-slate-300 bg-white p-4 text-[#101020] shadow-md sm:p-6">
+      {copyMode === 'all' && (
+        <div className="no-print rounded-xl border border-[#00A070]/30 bg-[#E6F6F0] px-3.5 py-2 text-xs font-semibold text-[#007050]">
+          All 3 Copies selected — showing <strong>Original</strong> on screen. Browser <strong>Print</strong>, <strong>Download PDF</strong>, and <strong>Share</strong> include Original, Duplicate &amp; Triplicate copies.
+        </div>
+      )}
+
+      {/* On-screen & Browser Print A4 Sheets (all selected copies printed) */}
+      {selectedCopies.map((copyLabel, copyIdx) => (
+        <article
+          key={copyLabel}
+          className={`a4-sheet relative mx-auto max-w-[210mm] overflow-hidden rounded-xl border border-slate-300 bg-white p-4 text-[#101020] shadow-md sm:p-6 ${
+            copyIdx > 0 ? 'hidden print:block' : ''
+          } ${copyIdx < selectedCopies.length - 1 ? 'print-page-break' : ''}`}
+        >
         {invoice.status === 'cancelled' && (
           <div className="pointer-events-none fixed inset-0 z-20 flex items-center justify-center print:fixed sm:absolute">
             <div className="-rotate-30 select-none rounded-xl border-8 border-red-600/35 px-8 py-3 text-5xl font-black tracking-[0.25em] text-red-600/35 sm:text-7xl">
@@ -293,7 +309,7 @@ export function BillViewPage() {
         <div className={`border-2 ${accentBorder} text-[11px] leading-snug`}>
           <div className={`flex items-center justify-between px-3 py-1.5 text-[10px] font-extrabold uppercase tracking-wider ${accentBgSoft} border-b ${accentBorder}`}>
             <span className={accentText}>Tax Invoice</span>
-            <span>{selectedCopies[0]}</span>
+            <span>{copyLabel}</span>
           </div>
 
           {/* Company Header */}
@@ -385,6 +401,8 @@ export function BillViewPage() {
                       </div>
                       <div className="text-[9.5px] text-slate-600">
                         {[
+                          it.part_code_snapshot && `Code: ${it.part_code_snapshot}`,
+                          it.serial_no_snapshot && `S/N: ${it.serial_no_snapshot}`,
                           it.battery_name_snapshot,
                           it.range_label_snapshot,
                           it.mileage_snapshot && `Mileage: ${it.mileage_snapshot}`,
@@ -404,7 +422,11 @@ export function BillViewPage() {
                     <td className="border-r border-slate-200 px-1 py-2 text-center font-mono">{it.hsn_sac_snapshot}</td>
                     <td className="border-r border-slate-200 px-1 py-2 text-center font-bold tabular-nums">{it.qty}</td>
                     <td className="border-r border-slate-200 px-1.5 py-2 text-right tabular-nums">{formatINR(it.unit_price_incl_paise)}</td>
-                    <td className="border-r border-slate-200 px-1.5 py-2 text-right tabular-nums">{it.discount_paise > 0 ? formatINR(it.discount_paise) : '—'}</td>
+                    <td className="border-r border-slate-200 px-1.5 py-2 text-right tabular-nums">
+                      {it.discount_paise + (it.bill_discount_share_paise ?? 0) > 0
+                        ? formatINR(it.discount_paise + (it.bill_discount_share_paise ?? 0))
+                        : '—'}
+                    </td>
                     <td className="border-r border-slate-200 px-1.5 py-2 text-right tabular-nums">{formatINR(it.taxable_paise)}</td>
                     <td className="border-r border-slate-200 px-1 py-2 text-center font-bold">{formatGstBps(it.gst_rate_bps)}</td>
                     {isIntra ? (
@@ -423,7 +445,7 @@ export function BillViewPage() {
           </div>
 
           {/* Totals & Payments */}
-          <div className="grid grid-cols-1 border-b border-slate-300 sm:grid-cols-12">
+          <div className="invoice-keep-together grid grid-cols-1 border-b border-slate-300 sm:grid-cols-12">
             <div className="border-b border-slate-300 p-3 sm:col-span-7 sm:border-r sm:border-b-0">
               <div className="text-[10px] font-bold uppercase text-slate-500">Amount in Words</div>
               <div className="text-xs font-extrabold">{amountInWordsINR(invoice.grand_total_paise)}</div>
@@ -461,7 +483,10 @@ export function BillViewPage() {
               <dl className="space-y-1 text-[11px]">
                 <div className="flex justify-between"><dt className="text-slate-600">Gross Total</dt><dd className="tabular-nums">{formatINR(invoice.items_gross_paise)}</dd></div>
                 {invoice.items_discount_paise > 0 && (
-                  <div className="flex justify-between"><dt className="text-slate-600">Discount</dt><dd className="tabular-nums">−{formatINR(invoice.items_discount_paise)}</dd></div>
+                  <div className="flex justify-between"><dt className="text-slate-600">Item Discount</dt><dd className="tabular-nums">−{formatINR(invoice.items_discount_paise)}</dd></div>
+                )}
+                {(invoice.bill_discount_paise ?? 0) > 0 && (
+                  <div className="flex justify-between"><dt className="text-slate-600">Bill Discount</dt><dd className="tabular-nums">−{formatINR(invoice.bill_discount_paise)}</dd></div>
                 )}
                 <div className="flex justify-between border-t border-slate-200 pt-1"><dt className="text-slate-600">Taxable Value</dt><dd className="font-semibold tabular-nums">{formatINR(invoice.taxable_total_paise)}</dd></div>
                 {isIntra ? (
@@ -472,8 +497,15 @@ export function BillViewPage() {
                 ) : (
                   <div className="flex justify-between"><dt className="text-slate-600">IGST</dt><dd className="tabular-nums">{formatINR(invoice.igst_total_paise)}</dd></div>
                 )}
+                <div className="flex justify-between">
+                  <dt className="text-slate-600">Round Off</dt>
+                  <dd className="tabular-nums">
+                    {(invoice.round_off_paise ?? 0) >= 0 ? '+' : ''}
+                    {formatINR(invoice.round_off_paise ?? 0)}
+                  </dd>
+                </div>
                 <div className={`flex justify-between border-t-2 ${accentBorder} pt-1 text-sm font-black`}>
-                  <dt>Grand Total</dt><dd className="tabular-nums">{formatINR(invoice.grand_total_paise)}</dd>
+                  <dt>Grand Total</dt><dd className="tabular-nums">{formatINR(invoice.grand_total_paise, { showDecimals: false })}</dd>
                 </div>
                 <div className="flex justify-between text-[#007050]">
                   <dt>Amount Paid</dt><dd className="font-bold tabular-nums">{formatINR(invoice.amount_paid_paise)}</dd>
@@ -486,17 +518,21 @@ export function BillViewPage() {
           </div>
 
           {/* Warranties, Terms, Bank */}
-          <div className="grid grid-cols-1 border-b border-slate-300 sm:grid-cols-12">
+          <div className="invoice-keep-together grid grid-cols-1 border-b border-slate-300 sm:grid-cols-12">
             <div className="border-b border-slate-300 p-3 sm:col-span-8 sm:border-r sm:border-b-0">
-              <div className={`text-[10px] font-extrabold uppercase ${accentText}`}>Warranty (Per Model)</div>
-              <ul className="mt-0.5 space-y-0.5 text-[10px]">
-                {uniqueWarranties.map((w) => (
-                  <li key={w.model}>
-                    • <strong>{w.model}:</strong> Battery {w.bat} months, Charger {w.chg} months
-                  </li>
-                ))}
-              </ul>
-              <div className={`mt-2.5 text-[10px] font-extrabold uppercase ${accentText}`}>Terms &amp; Conditions</div>
+              {uniqueWarranties.length > 0 && (
+                <>
+                  <div className={`text-[10px] font-extrabold uppercase ${accentText}`}>Warranty (Per Item)</div>
+                  <ul className="mt-0.5 space-y-0.5 text-[10px]">
+                    {uniqueWarranties.map((w) => (
+                      <li key={`${w.model}-${w.text}`}>
+                        • <strong>{w.model}:</strong> {w.text}
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              <div className={`${uniqueWarranties.length > 0 ? 'mt-2.5' : ''} text-[10px] font-extrabold uppercase ${accentText}`}>Terms &amp; Conditions</div>
               <p className="mt-0.5 whitespace-pre-line text-[10px] text-slate-700">{invoice.terms_text}</p>
             </div>
 
@@ -527,7 +563,7 @@ export function BillViewPage() {
           </div>
 
           {/* Signatures */}
-          <div className="grid grid-cols-2 gap-4 px-3 pt-10 pb-3 text-[10.5px]">
+          <div className="invoice-keep-together grid grid-cols-2 gap-4 px-3 pt-10 pb-3 text-[10.5px]">
             <div><div className="w-40 border-t border-slate-500 pt-1 font-semibold">Customer Signature</div></div>
             <div className="text-right">
               <div className="mb-1 text-[10px] font-bold">For {invoice.company_name_snapshot}</div>
@@ -535,7 +571,8 @@ export function BillViewPage() {
             </div>
           </div>
         </div>
-      </article>
+        </article>
+      ))}
 
       {payOpen && (
         <AddPaymentModal invoice={invoice} onClose={() => setPayOpen(false)} onSaved={load} />

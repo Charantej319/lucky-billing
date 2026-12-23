@@ -1,5 +1,13 @@
 export type UserRole = 'admin' | 'employee';
 export type InvoiceType = 'retail' | 'dealer';
+export type LineItemType =
+  | 'vehicle'
+  | 'spare_part'
+  | 'accessory'
+  | 'battery'
+  | 'charger'
+  | 'service';
+export type ProductCategory = 'spare_part' | 'accessory' | 'battery';
 export type SupplyType = 'intra' | 'inter';
 export type InvoiceStatus = 'active' | 'cancelled';
 export type PaymentMode =
@@ -58,6 +66,7 @@ export interface VehicleModel {
   mileage: string;
   battery_warranty_months: number;
   charger_warranty_months: number;
+  image_url: string;
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -67,6 +76,7 @@ export interface BatteryType {
   id: string;
   name: string;
   description: string;
+  image_url: string;
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -88,6 +98,23 @@ export interface ModelVariant {
   range_label: string;
   retail_price_paise: number;
   dealer_price_paise: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Product {
+  id: string;
+  name: string;
+  category: ProductCategory;
+  part_code: string;
+  description: string;
+  hsn_code: string;
+  gst_rate_bps: number;
+  retail_price_paise: number;
+  dealer_price_paise: number;
+  warranty_months: number | null;
+  image_url: string;
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -162,12 +189,15 @@ export interface Invoice {
 
   items_gross_paise: number;
   items_discount_paise: number;
+  bill_discount_paise: number;
+  total_discount_paise: number;
   subtotal_incl_paise: number;
   taxable_total_paise: number;
   cgst_total_paise: number;
   sgst_total_paise: number;
   igst_total_paise: number;
   tax_total_paise: number;
+  round_off_paise: number;
   grand_total_paise: number;
 
   amount_paid_paise: number;
@@ -190,8 +220,10 @@ export interface InvoiceItem {
   invoice_id: string;
   company_id: string;
   sort_order: number;
+  line_type: LineItemType;
   model_id: string | null;
   variant_id: string | null;
+  product_id: string | null;
   colour_id: string | null;
   model_name_snapshot: string;
   old_name_snapshot: string;
@@ -199,6 +231,8 @@ export interface InvoiceItem {
   range_label_snapshot: string;
   mileage_snapshot: string;
   colour_name_snapshot: string;
+  part_code_snapshot: string;
+  serial_no_snapshot: string;
   hsn_sac_snapshot: string;
   gst_rate_bps: number;
   battery_warranty_months_snapshot: number;
@@ -206,6 +240,7 @@ export interface InvoiceItem {
   qty: number;
   unit_price_incl_paise: number;
   discount_paise: number;
+  bill_discount_share_paise: number;
   line_total_incl_paise: number;
   taxable_paise: number;
   cgst_paise: number;
@@ -246,8 +281,12 @@ export interface AuditLogEntry {
 
 export interface DraftLineItem {
   key: string;
+  /** Present when editing a line that already exists on the saved invoice. */
+  existing_id?: string | null;
+  line_type: LineItemType;
   model_id: string | null;
   variant_id: string | null;
+  product_id: string | null;
   colour_id: string | null;
   model_name_snapshot: string;
   old_name_snapshot: string;
@@ -255,6 +294,8 @@ export interface DraftLineItem {
   range_label_snapshot: string;
   mileage_snapshot: string;
   colour_name_snapshot: string;
+  part_code_snapshot: string;
+  serial_no_snapshot: string;
   hsn_sac_snapshot: string;
   gst_rate_bps: number;
   battery_warranty_months_snapshot: number;
@@ -276,6 +317,21 @@ export interface DraftPayment {
   reference: string;
   notes: string;
 }
+
+export const PRODUCT_CATEGORY_LABELS: Record<ProductCategory, string> = {
+  spare_part: 'Spare Part',
+  accessory: 'Accessory',
+  battery: 'Battery',
+};
+
+export const LINE_TYPE_LABELS: Record<LineItemType, string> = {
+  vehicle: 'Vehicle',
+  spare_part: 'Spare Part',
+  accessory: 'Accessory',
+  battery: 'Battery',
+  charger: 'Charger',
+  service: 'Service',
+};
 
 export const PAYMENT_MODE_LABELS: Record<PaymentMode, string> = {
   cash: 'Cash',
