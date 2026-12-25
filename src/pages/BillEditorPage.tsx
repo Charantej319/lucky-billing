@@ -21,6 +21,7 @@ import {
   todayISODate,
 } from '../lib/money';
 import { findStateByCode, INDIAN_STATES } from '../lib/states';
+import { getGstinStateCode, normalizeGstin, validateCustomerGstin } from '../lib/gstin';
 import {
   DEFAULT_TERMS_TEXT,
   LINE_TYPE_LABELS,
@@ -576,14 +577,32 @@ export function BillEditorPage() {
   };
 
   const applyCustomer = (c: Customer) => {
+    const cleanGstin = normalizeGstin(c.gstin ?? '');
+    const gstinState = getGstinStateCode(cleanGstin);
     setCustName(c.name);
     setCustShopName(c.shop_name);
     setCustPhone(c.phone);
     setCustAddress(c.address);
-    setCustStateCode(c.state_code || '36');
-    setCustGstin(c.gstin);
+    setCustStateCode(
+      c.state_code || (gstinState && findStateByCode(gstinState) ? gstinState : '36'),
+    );
+    setCustGstin(cleanGstin);
     setPhoneMatches([]);
   };
+
+  const handleGstinChange = (raw: string) => {
+    const next = raw.toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, 15);
+    setCustGstin(next);
+    const gstinState = getGstinStateCode(next);
+    if (gstinState && findStateByCode(gstinState)) {
+      setCustStateCode(gstinState);
+    }
+  };
+
+  const gstinStateCode = getGstinStateCode(custGstin);
+  const gstinStateMismatch = Boolean(gstinStateCode && gstinStateCode !== custStateCode);
+  const gstinMismatchState = gstinStateCode ? findStateByCode(gstinStateCode) : undefined;
+  const currentPosState = findStateByCode(custStateCode);
 
   const validateStep = (s: number): string | null => {
     if (s === 0) {
@@ -595,6 +614,8 @@ export function BillEditorPage() {
     }
     if (s === 2) {
       if (!custName.trim()) return 'Customer name is required.';
+      const gstinErr = validateCustomerGstin(custGstin, invoiceType);
+      if (gstinErr) return gstinErr;
     }
     if (s === 3) {
       if (items.length === 0) return 'Add at least one vehicle line item.';
@@ -617,17 +638,22 @@ export function BillEditorPage() {
         if (it.discount_paise > it.qty * it.unit_price_incl_paise) {
           return `Line ${i + 1}: Discount cannot exceed line total.`;
         }
-        if (it.line_type === 'vehicle' && invoiceType === 'retail') {
+        if (it.line_type === 'vehicle') {
           const unitArr = syncUnitsCount(it.units, it.qty);
           for (let u = 0; u < unitArr.length; u++) {
             const un = unitArr[u];
-            if (!un.chassis_no.trim() || !un.motor_no.trim() || !un.battery_no.trim() || !un.charger_no.trim()) {
+            if (
+              invoiceType === 'retail' &&
+              (!un.chassis_no.trim() || !un.motor_no.trim() || !un.battery_no.trim() || !un.charger_no.trim())
+            ) {
               return `Line ${i + 1}, Unit ${u + 1}: Enter chassis, motor, battery & charger numbers for retail bills.`;
             }
             const ch = un.chassis_no.trim().toUpperCase();
-            if (seen.has(ch)) return `Duplicate chassis number ${ch} on this bill.`;
-            if (chassisWarnings[ch]) return `Chassis number ${ch} is already used on an active bill.`;
-            seen.add(ch);
+            if (ch) {
+              if (seen.has(ch)) return `Duplicate chassis number ${ch} on this bill.`;
+              if (chassisWarnings[ch]) return `Chassis number ${ch} is already used on an active bill.`;
+              seen.add(ch);
+            }
           }
         }
       }
@@ -703,13 +729,19 @@ export function BillEditorPage() {
       qty: it.qty,
       discount_paise: it.discount_paise,
       units:
-        it.line_type === 'vehicle' && invoiceType === 'retail'
-          ? syncUnitsCount(it.units, it.qty).map((u) => ({
-              chassis_no: u.chassis_no.trim().toUpperCase(),
-              motor_no: u.motor_no.trim(),
-              battery_no: u.battery_no.trim(),
-              charger_no: u.charger_no.trim(),
-            }))
+        it.line_type === 'vehicle'
+          ? syncUnitsCount(it.units, it.qty)
+              .map((u) => ({
+                chassis_no: u.chassis_no.trim().toUpperCase(),
+                motor_no: u.motor_no.trim(),
+                battery_no: u.battery_no.trim(),
+                charger_no: u.charger_no.trim(),
+              }))
+              .filter(
+                (u) =>
+                  invoiceType === 'retail' ||
+                  Boolean(u.chassis_no || u.motor_no || u.battery_no || u.charger_no),
+              )
           : [],
     }));
 
@@ -1041,28 +1073,41 @@ export function BillEditorPage() {
               />
             </div>
 
-            {invoiceType === 'dealer' && (
-              <>
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">Shop / Firm Name</label>
-                  <input
-                    value={custShopName}
-                    onChange={(e) => setCustShopName(e.target.value)}
-                    placeholder="Dealer showroom / business name"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">Dealer GSTIN</label>
-                  <input
-                    value={custGstin}
-                    onChange={(e) => setCustGstin(e.target.value.toUpperCase())}
-                    placeholder="36ABCDE1234F1Z5"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm uppercase"
-                  />
-                </div>
-              </>
-            )}
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                Business / Firm Name
+              </label>
+              <input
+                value={custShopName}
+                onChange={(e) => setCustShopName(e.target.value)}
+                placeholder="Business, showroom, or firm name (optional)"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-bold text-slate-700">
+                Customer GSTIN{invoiceType === 'dealer' ? ' *' : ' (optional)'}
+              </label>
+              <input
+                required={invoiceType === 'dealer'}
+                maxLength={15}
+                value={custGstin}
+                onChange={(e) => handleGstinChange(e.target.value)}
+                placeholder="36ABCDE1234F1Z5"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm uppercase"
+              />
+              {custGstin.trim() && validateCustomerGstin(custGstin, invoiceType) && (
+                <p className="mt-1 text-[11px] font-semibold text-red-700">
+                  {validateCustomerGstin(custGstin, invoiceType)}
+                </p>
+              )}
+              {invoiceType === 'dealer' && !custGstin.trim() && (
+                <p className="mt-1 text-[11px] font-semibold text-amber-700">
+                  Mandatory for dealer bills.
+                </p>
+              )}
+            </div>
 
             <div>
               <label className="mb-1 block text-xs font-bold text-slate-700">
@@ -1079,9 +1124,20 @@ export function BillEditorPage() {
                   </option>
                 ))}
               </select>
+              {gstinStateMismatch && (
+                <p className="mt-1 flex items-start gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-1 text-[11px] font-semibold text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                  <span>
+                    GSTIN state code ({gstinStateCode}
+                    {gstinMismatchState ? ` — ${gstinMismatchState.name}` : ''}) differs from Place of Supply (
+                    {custStateCode}
+                    {currentPosState ? ` — ${currentPosState.name}` : ''}). Please verify before saving.
+                  </span>
+                </p>
+              )}
             </div>
 
-            <div className={invoiceType === 'dealer' ? 'sm:col-span-1' : 'sm:col-span-2'}>
+            <div className="sm:col-span-1">
               <label className="mb-1 block text-xs font-bold text-slate-700">Address</label>
               <textarea
                 rows={2}
@@ -1573,15 +1629,16 @@ export function BillEditorPage() {
                     </div>
                   )}
 
-                  {/* Per-unit serial numbers (MANDATORY only for VEHICLE lines on RETAIL bills) */}
-                  {isVehicle && invoiceType === 'retail' && (
+                  {/* Per-unit serial numbers (Mandatory on RETAIL, Optional on DEALER) */}
+                  {isVehicle && (
                     <div className="mt-3 space-y-2 border-t border-slate-200 pt-3">
                       <div className="text-[11px] font-extrabold uppercase tracking-wide text-[#007050]">
-                        Unit Serial Numbers (Required — {unitArr.length} set{unitArr.length > 1 ? 's' : ''})
+                        Unit Serial Numbers ({invoiceType === 'retail' ? 'Required' : 'Optional'} — {unitArr.length} set{unitArr.length > 1 ? 's' : ''})
                       </div>
                       {unitArr.map((u, uIdx) => {
                         const cleanCh = u.chassis_no.trim().toUpperCase();
                         const chDup = Boolean(cleanCh && chassisWarnings[cleanCh]);
+                        const reqMark = invoiceType === 'retail' ? ' *' : '';
                         return (
                           <div
                             key={uIdx}
@@ -1591,7 +1648,7 @@ export function BillEditorPage() {
                           >
                             <div>
                               <label className="mb-0.5 block text-[10px] font-bold uppercase text-slate-600">
-                                Unit {uIdx + 1} Chassis No. *
+                                Unit {uIdx + 1} Chassis No.{reqMark}
                               </label>
                               <input
                                 value={u.chassis_no}
@@ -1609,7 +1666,7 @@ export function BillEditorPage() {
                             </div>
                             <div>
                               <label className="mb-0.5 block text-[10px] font-bold uppercase text-slate-600">
-                                Unit {uIdx + 1} Motor No. *
+                                Unit {uIdx + 1} Motor No.{reqMark}
                               </label>
                               <input
                                 value={u.motor_no}
@@ -1619,7 +1676,7 @@ export function BillEditorPage() {
                             </div>
                             <div>
                               <label className="mb-0.5 block text-[10px] font-bold uppercase text-slate-600">
-                                Unit {uIdx + 1} Battery No. *
+                                Unit {uIdx + 1} Battery No.{reqMark}
                               </label>
                               <input
                                 value={u.battery_no}
@@ -1629,7 +1686,7 @@ export function BillEditorPage() {
                             </div>
                             <div>
                               <label className="mb-0.5 block text-[10px] font-bold uppercase text-slate-600">
-                                Unit {uIdx + 1} Charger No. *
+                                Unit {uIdx + 1} Charger No.{reqMark}
                               </label>
                               <input
                                 value={u.charger_no}

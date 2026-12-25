@@ -30,7 +30,7 @@ These are **separate legal businesses**. Never mix their data on a bill.
 - **Only the admin can cancel a bill, edit/remove recorded payments, manage master data, view the audit log, or export backups.**
 - Cancelled bills are read-only; cancelled invoice numbers cannot be reused.
 - **Bills are never deleted.**
-- **Audit log is kept:** Every bill create, edit, payment, cancel, and backup writes an append-only row to `audit_log` (who, when, old, new). Users cannot edit or delete the log; only the admin can view it.
+- **Audit log is kept:** Every bill create, edit, payment, cancel, backup, and product catalogue create/update writes an append-only row to `audit_log` (who, when, old, new). Users cannot edit or delete the log; only the admin can view it.
 
 ## Tech Stack
 
@@ -57,7 +57,7 @@ These are **separate legal businesses**. Never mix their data on a bill.
 1. **Tax / GST Rules**
    - Supports **both intra-state (CGST + SGST)** and **inter-state (IGST)** based on place of supply (default Telangana `36` → CGST + SGST).
    - **Tax-inclusive pricing:** Prices include GST; taxable value and GST components are back-calculated in exact integer paise after line-item and proportional whole-bill discounts.
-   - Configurable GST rates: `0%`, `5%`, `12%`, `18%`, `28%` (default `5%` for vehicle models, `18%` for accessory/charger/service lines; editable per line).
+   - Configurable GST rates: `0%`, `5%`, `12%`, `18%`, `28%`, set in the **admin catalogue** (`vehicle_models` and `products`) and read-only on bills (default `5%` for vehicle models, `18%` for spare parts, accessories, and standalone batteries).
    - **Round off grand total to nearest ₹1**, storing exact `round_off_paise` (`-49` to `+50`) and displaying it on bills and PDFs.
 
 2. **Invoice Numbering**
@@ -66,8 +66,10 @@ These are **separate legal businesses**. Never mix their data on a bill.
 
 3. **Line Items, EV Serials & Warranties**
    - **Non-registration EVs** (no RTO / registration / hypothecation fields).
-   - **Vehicle lines:** model, variant, colour, mileage, qty, price (> 0), flat ₹ discount, HSN/SAC, GST %, **battery & charger warranty months (editable on each bill line)**. On **retail** bills, every vehicle unit requires its own unique chassis, motor, battery, and charger number.
-   - **Accessory / charger / service lines:** allowed with **no vehicle model** — name, HSN/SAC, GST % (default `18%`), qty, price (> 0), flat ₹ discount, optional editable warranty months, and **no serial numbers required** (even on retail bills).
+   - **Every bill line must be a catalogue item** — either a **vehicle variant** (`model_variants`) or a **catalogue product** (`products`). There are **no free-typed accessory, charger, or service lines**. A charger sold on its own is added by the admin as an **Accessory** in the `products` catalogue.
+   - **Price, GST %, HSN, and warranty come from the admin catalogue and are read-only on the bill** (snapshotted on save; ignored if sent by the client). On edit with the same bill type, existing lines keep their saved snapshot values; new lines — or all lines if the bill type changes — take the current catalogue price for that bill type. Employees can change only **quantity** and **discount** (plus serial numbers where applicable).
+   - **Vehicle lines:** model, variant, colour, mileage, qty, catalogue price (> 0), flat ₹ discount, HSN, GST %, and catalogue **battery & charger warranty months (not editable on the bill)**. On **retail** bills, every vehicle unit requires its own unique chassis, motor, battery, and charger number. On **dealer** bills, chassis, motor, battery, and charger numbers are **optional** (any entered chassis number is still checked for duplicates across active bills, and entered serials appear on the bill and PDF).
+   - **Product lines (`spare_part`, `accessory`, `battery`):** selected from the shared `products` catalogue with HSN, GST %, catalogue retail/dealer price (> 0), optional part code, optional warranty months (not editable on the bill), and no vehicle serial unit set required even on retail bills. A **battery sold on its own** has an **optional serial number**.
    - **Terms & conditions** prefill from company defaults (starting 5 safety terms) and are editable per bill (snapshotted on save).
 
 4. **Discounts**
@@ -81,8 +83,10 @@ These are **separate legal businesses**. Never mix their data on a bill.
    - Payments cannot exceed the rounded grand total on create, edit, or `add_payment`; edits cannot lower bill total below already-paid amount.
    - Only admin can edit/remove recorded payments; employees can add later payments against a balance.
 
-6. **Shared Master Catalog with Dual Pricing**
-   - Shared `vehicle_models`, `battery_types`, `colours`, and `model_variants` (Retail & Dealer tax-inclusive prices), managed by admin only.
+6. **Shared Master Catalog, Products & Images**
+   - Shared `vehicle_models`, `battery_types`, `colours`, and `model_variants` (Retail & Dealer tax-inclusive prices > ₹0), managed by admin only.
+   - Shared **`products` catalogue** (Admin → **Spare Parts & Accessories**) for three categories: `spare_part`, `accessory`, and `battery` (standalone batteries for sale). A charger sold on its own is added as an **Accessory**. Fields: name, category, part code (optional), description (optional), HSN (required), GST % (required), retail price (> ₹0, incl. GST), dealer price (> ₹0, incl. GST), warranty months (optional), image, and active flag. Every product create/update is recorded in `audit_log`, and the table is included in backup and restore.
+   - **Product, model & battery images:** stored in the private **`product-images`** Supabase Storage bucket (JPG, PNG, or WebP only; auto-resized to ~800px and compressed before upload; 2 MB limit). Signed-in active users can view; only admin can upload, replace, or delete. Replaced/removed image files are deleted only after the database save succeeds (cancelled or failed saves keep the previous image and delete newly uploaded files). Placeholders appear when no image is set. Images are shown on the catalogue picker cards and admin screens only — **never on printed invoices or PDFs**.
 
 ## Non-Negotiable Rules
 

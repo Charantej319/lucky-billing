@@ -277,6 +277,38 @@ async function run() {
   assertNoOverlapAndInBounds(cancelRes, 'Cancelled 10 vehicles + long terms');
   console.log(`  PASS  Cancelled 10 vehicles + long terms -> ${cancelRes.totalPages} page(s), 0 overlaps`);
 
+  // Dealer bill with optional partial serial numbers (only chassis & motor filled)
+  const dealerItems = makeRetailItems(2);
+  dealerItems[0].units = [{ chassis_no: 'CH-DLR-1', motor_no: 'MT-DLR-1', battery_no: '', charger_no: '' }];
+  dealerItems[1].units = [];
+  const dealerRes = await generateInvoicePdfWithMeta(
+    baseInvoice({ invoice_type: 'dealer', invoice_number: 'LEV-0044', customer_gstin: '29ABCDE1234F1Z5' }),
+    dealerItems,
+    samplePayments,
+    [INVOICE_COPIES[0]],
+  );
+  assertNoOverlapAndInBounds(dealerRes, 'Dealer bill with partial optional serials');
+  const dealerText = dealerRes.doc.output();
+  assert.ok(dealerText.includes('CH-DLR-1'), 'Dealer PDF should print entered chassis number');
+  assert.ok(dealerText.includes('MT-DLR-1'), 'Dealer PDF should print entered motor number');
+  assert.ok(dealerText.includes('GSTIN: 29ABCDE1234F1Z5'), 'Dealer PDF should print buyer GSTIN');
+  assert.ok(!dealerText.includes('BT: |'), 'Dealer PDF should omit blank battery/charger labels');
+  console.log(`  PASS  Dealer bill with partial optional serials & GSTIN -> ${dealerRes.totalPages} page(s), 0 overlaps`);
+
+  // Retail bill with optional buyer GSTIN prints it cleanly
+  const retailGstinRes = await generateInvoicePdfWithMeta(
+    baseInvoice({ invoice_type: 'retail', invoice_number: 'LEV-0045', customer_gstin: '36ABCDE1234F1Z5' }),
+    makeRetailItems(1),
+    samplePayments,
+    [INVOICE_COPIES[0]],
+  );
+  assertNoOverlapAndInBounds(retailGstinRes, 'Retail bill with buyer GSTIN');
+  assert.ok(
+    retailGstinRes.doc.output().includes('GSTIN: 36ABCDE1234F1Z5'),
+    'Retail PDF should print buyer GSTIN when provided',
+  );
+  console.log(`  PASS  Retail bill with buyer GSTIN -> ${retailGstinRes.totalPages} page(s), 0 overlaps`);
+
   console.log('\nAll multi-page PDF layout tests passed!');
 }
 

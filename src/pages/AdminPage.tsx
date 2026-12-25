@@ -22,7 +22,7 @@ import {
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../context/AuthContext';
 import { formatGstBps, formatINR, todayISODate } from '../lib/money';
-import { deleteCatalogImage, uploadCatalogImage } from '../lib/storage';
+import { deleteCatalogImages, planImageCleanup, uploadCatalogImage } from '../lib/storage';
 import {
   GST_RATE_OPTIONS,
   PRODUCT_CATEGORY_LABELS,
@@ -139,13 +139,15 @@ function ImageUploadField({
   folder,
   value,
   label,
-  onChange,
+  onUploaded,
+  onRemove,
   onError,
 }: {
   folder: 'products' | 'models' | 'batteries';
   value: string;
   label: string;
-  onChange: (nextPath: string) => void;
+  onUploaded: (newPath: string) => void;
+  onRemove: () => void;
   onError: (message: string) => void;
 }) {
   const [uploading, setUploading] = useState(false);
@@ -154,23 +156,10 @@ function ImageUploadField({
     if (!file) return;
     setUploading(true);
     try {
-      const nextPath = await uploadCatalogImage(folder, file, value);
-      onChange(nextPath);
+      const nextPath = await uploadCatalogImage(folder, file);
+      onUploaded(nextPath);
     } catch (err) {
       onError((err as Error).message || 'Upload failed.');
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleRemove = async () => {
-    if (!value) return;
-    setUploading(true);
-    try {
-      await deleteCatalogImage(value);
-      onChange('');
-    } catch (err) {
-      onError((err as Error).message || 'Delete failed.');
     } finally {
       setUploading(false);
     }
@@ -202,7 +191,7 @@ function ImageUploadField({
             <button
               type="button"
               disabled={uploading}
-              onClick={() => void handleRemove()}
+              onClick={onRemove}
               className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-white px-3 py-2 font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
             >
               <Trash2 className="h-3.5 w-3.5" /> Remove
@@ -210,8 +199,73 @@ function ImageUploadField({
           )}
         </div>
       </div>
+      <p className="mt-1 text-[11px] text-slate-500">
+        Changes apply when you save. Cancelling keeps the previous image.
+      </p>
     </div>
   );
+}
+
+/**
+ * Tracks a record's previously saved image path and any newly uploaded files
+ * during a form session so storage cleanup runs only after DB save, cancel, or failure.
+ */
+function useDeferredImageState() {
+  const [savedPath, setSavedPath] = useState('');
+  const [pendingUploads, setPendingUploads] = useState<string[]>([]);
+
+  const begin = useCallback((initialPath: string | null | undefined) => {
+    setSavedPath((initialPath ?? '').trim());
+    setPendingUploads([]);
+  }, []);
+
+  const trackUpload = useCallback((newPath: string) => {
+    setPendingUploads((prev) => [...prev, newPath]);
+  }, []);
+
+  const finishSaved = useCallback(async (finalPath: string) => {
+    const plan = planImageCleanup({
+      savedPath,
+      finalPath,
+      pendingUploads,
+      outcome: 'saved',
+    });
+    setSavedPath('');
+    setPendingUploads([]);
+    if (plan.deletePaths.length > 0) {
+      await deleteCatalogImages(plan.deletePaths);
+    }
+  }, [savedPath, pendingUploads]);
+
+  const finishCancelled = useCallback(async () => {
+    const plan = planImageCleanup({
+      savedPath,
+      finalPath: savedPath,
+      pendingUploads,
+      outcome: 'cancelled',
+    });
+    setSavedPath('');
+    setPendingUploads([]);
+    if (plan.deletePaths.length > 0) {
+      await deleteCatalogImages(plan.deletePaths);
+    }
+  }, [savedPath, pendingUploads]);
+
+  const finishFailed = useCallback(async (): Promise<string> => {
+    const plan = planImageCleanup({
+      savedPath,
+      finalPath: savedPath,
+      pendingUploads,
+      outcome: 'failed',
+    });
+    setPendingUploads([]);
+    if (plan.deletePaths.length > 0) {
+      await deleteCatalogImages(plan.deletePaths);
+    }
+    return plan.nextFormPath;
+  }, [savedPath, pendingUploads]);
+
+  return { begin, trackUpload, finishSaved, finishCancelled, finishFailed };
 }
 
 /* ============================================================================
@@ -224,6 +278,17 @@ function ModelsTab() {
   const [form, setForm] = useState<Partial<VehicleModel> | null>(null);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const imageState = useDeferredImageState();
+
+  const openModelForm = (next: Partial<VehicleModel>) => {
+    imageState.begin(next.image_url);
+    setForm({ ...next });
+  };
+
+  const closeModelForm = () => {
+    void imageState.finishCancelled();
+    setForm(null);
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -257,8 +322,12 @@ function ModelsTab() {
       ? await supabase.from('vehicle_models').update(payload).eq('id', form.id)
       : await supabase.from('vehicle_models').insert(payload);
     setSaving(false);
-    if (res.error) setMsg({ type: 'err', text: res.error.message });
-    else {
+    if (res.error) {
+      const restoredPath = await imageState.finishFailed();
+      setForm((prev) => (prev ? { ...prev, image_url: restoredPath } : prev));
+      setMsg({ type: 'err', text: res.error.message });
+    } else {
+      await imageState.finishSaved(payload.image_url);
       setMsg({ type: 'ok', text: form.id ? 'Model updated. Saved bills keep their original snapshots.' : 'Model added.' });
       setForm(null);
       await load();
@@ -275,7 +344,7 @@ function ModelsTab() {
         <button
           type="button"
           onClick={() =>
-            setForm({
+            openModelForm({
               name: '',
               old_name: '',
               hsn_code: '8711',
@@ -299,7 +368,7 @@ function ModelsTab() {
         <form onSubmit={(e) => void handleSave(e)} className="rounded-2xl border-2 border-[#00A070] bg-white p-4 shadow-sm">
           <div className="mb-3 flex items-center justify-between">
             <h3 className="font-extrabold text-[#101020]">{form.id ? 'Edit Model' : 'New Model'}</h3>
-            <button type="button" onClick={() => setForm(null)} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
+            <button type="button" onClick={closeModelForm} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div>
@@ -336,7 +405,11 @@ function ModelsTab() {
               folder="models"
               value={form.image_url ?? ''}
               label="Model Image"
-              onChange={(image_url) => setForm({ ...form, image_url })}
+              onUploaded={(newPath) => {
+                imageState.trackUpload(newPath);
+                setForm((prev) => (prev ? { ...prev, image_url: newPath } : prev));
+              }}
+              onRemove={() => setForm((prev) => (prev ? { ...prev, image_url: '' } : prev))}
               onError={(text) => setMsg({ type: 'err', text })}
             />
           </div>
@@ -346,7 +419,7 @@ function ModelsTab() {
               Active
             </label>
             <div className="flex gap-2">
-              <button type="button" onClick={() => setForm(null)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
+              <button type="button" onClick={closeModelForm} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
               <button type="submit" disabled={saving} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-4 py-2 text-sm font-bold text-white hover:bg-[#007050]">
                 <Check className="h-4 w-4" /> {saving ? 'Saving…' : 'Save Model'}
               </button>
@@ -394,7 +467,7 @@ function ModelsTab() {
                     </span>
                   </td>
                   <td className="px-3 py-2.5 text-right">
-                    <button type="button" onClick={() => setForm(m)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">
+                    <button type="button" onClick={() => openModelForm(m)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">
                       <Edit3 className="h-3.5 w-3.5" /> Edit
                     </button>
                   </td>
@@ -610,6 +683,17 @@ function ProductsTab() {
   const [form, setForm] = useState<Partial<Product> | null>(null);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const imageState = useDeferredImageState();
+
+  const openProductForm = (next: Partial<Product>) => {
+    imageState.begin(next.image_url);
+    setForm({ ...next });
+  };
+
+  const closeProductForm = () => {
+    void imageState.finishCancelled();
+    setForm(null);
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -688,8 +772,12 @@ function ProductsTab() {
       ? await supabase.from('products').update(payload).eq('id', form.id)
       : await supabase.from('products').insert(payload);
     setSaving(false);
-    if (res.error) setMsg({ type: 'err', text: res.error.message });
-    else {
+    if (res.error) {
+      const restoredPath = await imageState.finishFailed();
+      setForm((prev) => (prev ? { ...prev, image_url: restoredPath } : prev));
+      setMsg({ type: 'err', text: res.error.message });
+    } else {
+      await imageState.finishSaved(payload.image_url);
       setMsg({ type: 'ok', text: form.id ? 'Product updated (logged to Audit Log). Saved bills keep their original snapshots.' : 'Product added (logged to Audit Log).' });
       setForm(null);
       await load();
@@ -708,7 +796,7 @@ function ProductsTab() {
         <button
           type="button"
           onClick={() =>
-            setForm({
+            openProductForm({
               name: '',
               category: categoryFilter === 'all' ? 'spare_part' : categoryFilter,
               part_code: '',
@@ -763,7 +851,7 @@ function ProductsTab() {
         <form onSubmit={(e) => void handleSave(e)} className="rounded-2xl border-2 border-[#00A070] bg-white p-4 shadow-sm">
           <div className="mb-3 flex items-center justify-between">
             <h3 className="font-extrabold text-[#101020]">{form.id ? 'Edit Product' : 'New Product'}</h3>
-            <button type="button" onClick={() => setForm(null)} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
+            <button type="button" onClick={closeProductForm} className="p-1 text-slate-500"><X className="h-5 w-5" /></button>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div>
@@ -833,7 +921,11 @@ function ProductsTab() {
               folder="products"
               value={form.image_url ?? ''}
               label="Product Image"
-              onChange={(image_url) => setForm({ ...form, image_url })}
+              onUploaded={(newPath) => {
+                imageState.trackUpload(newPath);
+                setForm((prev) => (prev ? { ...prev, image_url: newPath } : prev));
+              }}
+              onRemove={() => setForm((prev) => (prev ? { ...prev, image_url: '' } : prev))}
               onError={(text) => setMsg({ type: 'err', text })}
             />
           </div>
@@ -843,7 +935,7 @@ function ProductsTab() {
               Active
             </label>
             <div className="flex gap-2">
-              <button type="button" onClick={() => setForm(null)} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
+              <button type="button" onClick={closeProductForm} className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold">Cancel</button>
               <button type="submit" disabled={saving} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-4 py-2 text-sm font-bold text-white hover:bg-[#007050]">
                 <Check className="h-4 w-4" /> {saving ? 'Saving…' : 'Save Product'}
               </button>
@@ -901,7 +993,7 @@ function ProductsTab() {
                   </td>
                   <td className="px-3 py-2.5 text-right whitespace-nowrap">
                     <div className="inline-flex items-center gap-1.5">
-                      <button type="button" onClick={() => setForm(p)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">
+                      <button type="button" onClick={() => openProductForm(p)} className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">
                         <Edit3 className="h-3.5 w-3.5" /> Edit
                       </button>
                       <button
@@ -935,6 +1027,17 @@ function BatteriesTab() {
   const [rows, setRows] = useState<BatteryType[]>([]);
   const [form, setForm] = useState<Partial<BatteryType> | null>(null);
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const imageState = useDeferredImageState();
+
+  const openBatteryForm = (next: Partial<BatteryType>) => {
+    imageState.begin(next.image_url);
+    setForm({ ...next });
+  };
+
+  const closeBatteryForm = () => {
+    void imageState.finishCancelled();
+    setForm(null);
+  };
 
   const load = useCallback(async () => {
     const { data, error } = await supabase.from('battery_types').select('*').order('name');
@@ -958,8 +1061,12 @@ function BatteriesTab() {
     const res = form.id
       ? await supabase.from('battery_types').update(payload).eq('id', form.id)
       : await supabase.from('battery_types').insert(payload);
-    if (res.error) setMsg({ type: 'err', text: res.error.message });
-    else {
+    if (res.error) {
+      const restoredPath = await imageState.finishFailed();
+      setForm((prev) => (prev ? { ...prev, image_url: restoredPath } : prev));
+      setMsg({ type: 'err', text: res.error.message });
+    } else {
+      await imageState.finishSaved(payload.image_url);
       setMsg({ type: 'ok', text: 'Battery type saved.' });
       setForm(null);
       await load();
@@ -970,7 +1077,7 @@ function BatteriesTab() {
     <div className="space-y-3">
       <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4">
         <h2 className="text-base font-extrabold text-[#101020]">Battery Types</h2>
-        <button type="button" onClick={() => setForm({ name: '', description: '', image_url: '', is_active: true })} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white sm:text-sm">
+        <button type="button" onClick={() => openBatteryForm({ name: '', description: '', image_url: '', is_active: true })} className="inline-flex items-center gap-1 rounded-xl bg-[#00A070] px-3.5 py-2 text-xs font-bold text-white sm:text-sm">
           <Plus className="h-4 w-4" /> Add Battery
         </button>
       </div>
@@ -985,7 +1092,7 @@ function BatteriesTab() {
               Active
             </label>
             <div className="flex gap-1.5">
-              <button type="button" onClick={() => setForm(null)} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold">Cancel</button>
+              <button type="button" onClick={closeBatteryForm} className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold">Cancel</button>
               <button type="submit" className="rounded-lg bg-[#00A070] px-3 py-1.5 text-xs font-bold text-white">Save</button>
             </div>
           </div>
@@ -993,7 +1100,11 @@ function BatteriesTab() {
             folder="batteries"
             value={form.image_url ?? ''}
             label="Battery Image"
-            onChange={(image_url) => setForm({ ...form, image_url })}
+            onUploaded={(newPath) => {
+              imageState.trackUpload(newPath);
+              setForm((prev) => (prev ? { ...prev, image_url: newPath } : prev));
+            }}
+            onRemove={() => setForm((prev) => (prev ? { ...prev, image_url: '' } : prev))}
             onError={(text) => setMsg({ type: 'err', text })}
           />
         </form>
@@ -1008,7 +1119,7 @@ function BatteriesTab() {
                 {r.description && <div className="text-xs text-slate-500">{r.description}</div>}
               </div>
             </div>
-            <button type="button" onClick={() => setForm(r)} className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">Edit</button>
+            <button type="button" onClick={() => openBatteryForm(r)} className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold hover:bg-slate-100">Edit</button>
           </div>
         ))}
       </div>

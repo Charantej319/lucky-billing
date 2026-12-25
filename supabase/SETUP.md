@@ -8,9 +8,10 @@
 *(Already ran an earlier v2 `schema.sql`? Run these migrations in order in Supabase SQL Editor — none drops data:)*
 1. `supabase/migrations/20261223_add_mileage_and_upi_qr.sql` (if not already run)
 2. `supabase/migrations/20261223_billing_guards_and_restore.sql` (first checks & lists any existing serial clashes, zero-price lines, or overpaid bills before applying constraints)
-3. `supabase/migrations/20261223_bill_discount_roundoff_and_items.sql` (adds whole-bill flat discount proportional split, nearest-₹1 `round_off_paise`, editable per-line warranty, and accessory/charger/service lines)
+3. `supabase/migrations/20261223_bill_discount_roundoff_and_items.sql` (adds whole-bill flat discount proportional split, nearest-₹1 `round_off_paise`, and legacy non-vehicle line columns; superseded for new lines by migration #5)
 4. `supabase/migrations/20261223_server_side_paging_and_aggregates.sql` (adds server-side paging, chassis search, customer/dashboard SQL aggregates, and chunked 500-row backup export RPCs so nothing depends on fetching more than 1000 rows)
-5. `supabase/migrations/20261223_products_catalog_and_pricing.sql` (adds shared `products` catalogue for `spare_part`/`accessory`/`battery`, image fields on models & batteries, private `product-images` Storage bucket, `products` audit & backup, and server-side catalogue pricing enforcement ignoring client-sent prices/GST/HSN)
+5. `supabase/migrations/20261223_products_catalog_and_pricing.sql` (adds shared `products` catalogue for `spare_part`/`accessory`/`battery`, image fields on models & batteries, private `product-images` Storage bucket, `products` audit & backup, and server-side catalogue pricing enforcement ignoring client-sent prices/GST/HSN; every new bill line must be a vehicle variant or catalogue product — no free-typed lines)
+6. `supabase/migrations/20261226_gstin_validation.sql` (requires valid 15-character GSTIN on dealer bills and validates format whenever GSTIN is entered on retail or dealer bills; does not alter existing saved bills)
    - **2 companies:** `LUCKY ELECTRIC VEHICLES` (`LEV-`) and `LUCKY MOTORS` (`LM-`) with your 5 starting terms.
    - **11 models (no prices yet):** BBM Sportz Lite, BBM Sportz Plus, BBM Arena, BBM Arena Big, BBM Veespa, BBM E4, BBM Space 9, BBM Qube, BBM Volt, Bahubali-2, Bahubali-3.
    - Starter battery types (`Graphene`, `Lithium-Ion (LFP)`) and colours.
@@ -28,7 +29,8 @@
    ```
 4. Log into the app as admin:
    - **Admin → Employees**: click **Activate** (new auth users start inactive for safety), then assign each employee to `LEV-`, `LM-`, or both.
-   - **Admin → Models / Batteries / Colours / Variants & Prices**: add battery & range variants with **tax-inclusive** Retail & Dealer prices.
+   - **Admin → Models / Batteries / Colours / Variants & Prices**: add battery & range variants with **tax-inclusive** Retail & Dealer prices (both > ₹0) and optional model/battery images (auto-resized to ~800px and compressed into the private `product-images` bucket).
+   - **Admin → Spare Parts & Accessories**: add spare parts, accessories (including standalone chargers), and batteries for sale with HSN, GST %, both Retail & Dealer prices (> ₹0, tax-inclusive), optional part code/description/warranty, and optional image. Warranties, prices, GST %, and HSN come strictly from the catalogue and are read-only on bills.
    - **Admin → Companies**: add phone, email, bank/UPI details, and customize terms.
 
 ## 3. Backup & How to Restore
@@ -39,7 +41,7 @@ Log in as **admin → Admin → Backup → Export Full Backup (.json)**.
 - Save copies weekly to Google Drive or an external drive.
 
 ### Restoring a Backup (Emergency / New Supabase Project)
-Use `scripts/restore-backup.mjs` to generate a **single atomic transaction** (`BEGIN ... COMMIT`) that restores all 13 tables — including **cancelled bills and their items** — without weakening any RLS policies or triggers for app users:
+Use `scripts/restore-backup.mjs` to generate a **single atomic transaction** (`BEGIN ... COMMIT`) that restores all 14 tables — including `products` and **cancelled bills and their items** — without weakening any RLS policies or triggers for app users:
 ```bash
 node scripts/restore-backup.mjs lucky-billing-backup-YYYY-MM-DD.json restore.sql --clear-seed
 ```
@@ -61,8 +63,9 @@ node scripts/restore-backup.mjs lucky-billing-backup-YYYY-MM-DD.json restore.sql
    > **NEVER** put `service_role` in `.env*`, frontend code, Cloudflare Pages env vars, or git.
 2. Run checks:
    ```bash
-   npm run test:money   # Exact GST & balance tests (incl. 68000 @ 5%)
+   npm run test:money   # Exact GST, balance & image-cleanup tests (incl. 68000 @ 5%)
    npm run test:db      # Real PostgreSQL (PGlite) RLS, RPC & security tests
+   npm run test:pdf     # Multi-page A4 PDF & dealer/retail serial layout tests
    npm run typecheck
    npm run build
    ```

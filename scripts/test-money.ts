@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { planImageCleanup } from '../src/lib/imageCleanup.ts';
+import { getGstinStateCode, isValidGstin, validateCustomerGstin } from '../src/lib/gstin.ts';
 import {
   amountInWordsINR,
   calculateInvoice,
@@ -151,4 +153,103 @@ assert.equal(amountInWordsINR(6800000), 'Rupees Sixty Eight Thousand Only');
 assert.equal(amountInWordsINR(13700000), 'Rupees One Lakh Thirty Seven Thousand Only');
 assert.equal(amountInWordsINR(1250000000), 'Rupees One Crore Twenty Five Lakh Only');
 
-console.log('All money, GST, and balance tests passed!');
+// 10. Deferred catalogue image cleanup rules
+// Replace image -> Save succeeds: deletes ONLY the old saved image
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: 'products/old.webp',
+    finalPath: 'products/new.webp',
+    pendingUploads: ['products/new.webp'],
+    outcome: 'saved',
+  }),
+  { deletePaths: ['products/old.webp'], nextFormPath: 'products/new.webp' },
+);
+// Replace twice (A -> B) -> Save succeeds: deletes A and old saved image, keeps B
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: 'models/old.webp',
+    finalPath: 'models/new-b.webp',
+    pendingUploads: ['models/new-a.webp', 'models/new-b.webp'],
+    outcome: 'saved',
+  }),
+  { deletePaths: ['models/new-a.webp', 'models/old.webp'], nextFormPath: 'models/new-b.webp' },
+);
+// Remove image -> Save succeeds: deletes the old saved image
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: 'batteries/old.png',
+    finalPath: '',
+    pendingUploads: [],
+    outcome: 'saved',
+  }),
+  { deletePaths: ['batteries/old.png'], nextFormPath: '' },
+);
+// Replace image -> Cancel: keeps old saved image, deletes newly uploaded file
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: 'products/old.webp',
+    finalPath: 'products/new.webp',
+    pendingUploads: ['products/new.webp'],
+    outcome: 'cancelled',
+  }),
+  { deletePaths: ['products/new.webp'], nextFormPath: 'products/old.webp' },
+);
+// Remove image -> Cancel: deletes nothing, keeps old saved image
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: 'products/old.webp',
+    finalPath: '',
+    pendingUploads: [],
+    outcome: 'cancelled',
+  }),
+  { deletePaths: [], nextFormPath: 'products/old.webp' },
+);
+// Replace twice (A -> B) -> Save fails: keeps old saved image, deletes both A and B
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: 'models/old.webp',
+    finalPath: 'models/new-b.webp',
+    pendingUploads: ['models/new-a.webp', 'models/new-b.webp'],
+    outcome: 'failed',
+  }),
+  { deletePaths: ['models/new-a.webp', 'models/new-b.webp'], nextFormPath: 'models/old.webp' },
+);
+// Remove image -> Save fails: deletes nothing, restores old saved image
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: 'batteries/old.png',
+    finalPath: '',
+    pendingUploads: [],
+    outcome: 'failed',
+  }),
+  { deletePaths: [], nextFormPath: 'batteries/old.png' },
+);
+// New record -> Upload -> Cancel: deletes uploaded file, leaves path empty
+assert.deepEqual(
+  planImageCleanup({
+    savedPath: '',
+    finalPath: 'products/temp.webp',
+    pendingUploads: ['products/temp.webp'],
+    outcome: 'cancelled',
+  }),
+  { deletePaths: ['products/temp.webp'], nextFormPath: '' },
+);
+
+// 11. Customer GSTIN format, requirement, and state code extraction
+assert.equal(isValidGstin('36BCQPG3649N1ZX'), true);
+assert.equal(isValidGstin('36CMQPG5361N1ZE'), true);
+assert.equal(isValidGstin('29abcde1234f1z5'), true);
+assert.equal(isValidGstin('36ABCDE1234F1Z'), false);    // 14 chars
+assert.equal(isValidGstin('36ABCDE1234F1Z55'), false);  // 16 chars
+assert.equal(isValidGstin('36ABCDE1234F1A5'), false);   // 14th char must be Z
+assert.equal(isValidGstin('XXABCDE1234F1Z5'), false);   // first 2 must be digits
+assert.equal(getGstinStateCode('29ABCDE1234F1Z5'), '29');
+assert.equal(getGstinStateCode('INVALID'), null);
+assert.equal(validateCustomerGstin('', 'retail'), null);
+assert.match(validateCustomerGstin('', 'dealer') ?? '', /required/i);
+assert.match(validateCustomerGstin('BADGSTIN', 'retail') ?? '', /15-character/i);
+assert.match(validateCustomerGstin('BADGSTIN', 'dealer') ?? '', /15-character/i);
+assert.equal(validateCustomerGstin('36ABCDE1234F1Z5', 'dealer'), null);
+assert.equal(validateCustomerGstin('29ABCDE1234F1Z5', 'retail'), null);
+
+console.log('All money, GST, balance, image-cleanup, and GSTIN tests passed!');

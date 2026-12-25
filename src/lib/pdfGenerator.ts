@@ -339,19 +339,28 @@ export async function generateInvoicePdfWithMeta(
         .filter(Boolean)
         .join('\n');
 
-      const unitChunks =
-        invoice.invoice_type === 'retail' && it.units && it.units.length > 0
-          ? chunkUnits(it.units, 6)
-          : [];
+      const filledUnits = (it.units ?? []).filter(
+        (u) =>
+          u.chassis_no?.trim() ||
+          u.motor_no?.trim() ||
+          u.battery_no?.trim() ||
+          u.charger_no?.trim(),
+      );
+      const unitChunks = filledUnits.length > 0 ? chunkUnits(filledUnits, 6) : [];
+
+      const formatUnit = (u: VehicleUnit, num: number) =>
+        `Unit ${num}: ${[
+          u.chassis_no?.trim() ? `CH: ${u.chassis_no.trim()}` : '',
+          u.motor_no?.trim() ? `MT: ${u.motor_no.trim()}` : '',
+          u.battery_no?.trim() ? `BT: ${u.battery_no.trim()}` : '',
+          u.charger_no?.trim() ? `CG: ${u.charger_no.trim()}` : '',
+        ]
+          .filter(Boolean)
+          .join(' | ')}`;
 
       const firstChunkText =
         unitChunks.length > 0
-          ? unitChunks[0]
-              .map(
-                (u, ui) =>
-                  `Unit ${ui + 1}: CH: ${u.chassis_no} | MT: ${u.motor_no} | BT: ${u.battery_no} | CG: ${u.charger_no}`,
-              )
-              .join('\n')
+          ? unitChunks[0].map((u, ui) => formatUnit(u, ui + 1)).join('\n')
           : '';
 
       const firstDesc = [headerDesc, firstChunkText].filter(Boolean).join('\n');
@@ -377,10 +386,7 @@ export async function generateInvoicePdfWithMeta(
       for (let c = 1; c < unitChunks.length; c++) {
         const offset = c * 6;
         const contText = unitChunks[c]
-          .map(
-            (u, ui) =>
-              `Unit ${offset + ui + 1}: CH: ${u.chassis_no} | MT: ${u.motor_no} | BT: ${u.battery_no} | CG: ${u.charger_no}`,
-          )
+          .map((u, ui) => formatUnit(u, offset + ui + 1))
           .join('\n');
         const emptyCols = isIntra ? ['', '', '', '', '', '', '', '', ''] : ['', '', '', '', '', '', '', ''];
         bodyRows.push(['', `${it.model_name_snapshot} (contd.)\n${contText}`, ...emptyCols]);

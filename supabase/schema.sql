@@ -1011,6 +1011,12 @@ BEGIN
   v_cust_state_code := COALESCE(NULLIF(trim(p_customer ->> 'state_code'), ''), '36');
   v_cust_state_name := COALESCE(NULLIF(trim(p_customer ->> 'state_name'), ''), 'Telangana');
   v_cust_gstin := upper(trim(COALESCE(p_customer ->> 'gstin', '')));
+  IF p_invoice_type = 'dealer' AND v_cust_gstin = '' THEN
+    RAISE EXCEPTION 'GSTIN is required for dealer bills.';
+  END IF;
+  IF v_cust_gstin <> '' AND v_cust_gstin !~ '^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$' THEN
+    RAISE EXCEPTION 'Invalid GSTIN format. Enter a valid 15-character GSTIN (e.g. 36ABCDE1234F1Z5).';
+  END IF;
   v_ship_name := COALESCE(NULLIF(trim(p_customer ->> 'shipped_to_name'), ''), v_cust_name);
   v_ship_addr := COALESCE(NULLIF(trim(p_customer ->> 'shipped_to_address'), ''), v_cust_addr);
 

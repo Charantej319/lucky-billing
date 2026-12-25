@@ -409,15 +409,38 @@ export function BillViewPage() {
                           it.colour_name_snapshot,
                         ].filter(Boolean).join(' · ')}
                       </div>
-                      {invoice.invoice_type === 'retail' && it.units && it.units.length > 0 && (
-                        <div className="mt-1 space-y-0.5 rounded border border-slate-200 bg-slate-50 px-1.5 py-1 font-mono text-[9px]">
-                          {it.units.map((u, uIdx) => (
-                            <div key={u.id ?? uIdx}>
-                              <strong>U{uIdx + 1}:</strong> CH:{u.chassis_no} | MT:{u.motor_no} | BT:{u.battery_no} | CG:{u.charger_no}
-                            </div>
-                          ))}
-                        </div>
-                      )}
+                      {it.units &&
+                        it.units.some(
+                          (u) =>
+                            u.chassis_no?.trim() ||
+                            u.motor_no?.trim() ||
+                            u.battery_no?.trim() ||
+                            u.charger_no?.trim(),
+                        ) && (
+                          <div className="mt-1 space-y-0.5 rounded border border-slate-200 bg-slate-50 px-1.5 py-1 font-mono text-[9px]">
+                            {it.units
+                              .filter(
+                                (u) =>
+                                  u.chassis_no?.trim() ||
+                                  u.motor_no?.trim() ||
+                                  u.battery_no?.trim() ||
+                                  u.charger_no?.trim(),
+                              )
+                              .map((u, uIdx) => (
+                                <div key={u.id ?? uIdx}>
+                                  <strong>U{uIdx + 1}:</strong>{' '}
+                                  {[
+                                    u.chassis_no?.trim() && `CH:${u.chassis_no.trim()}`,
+                                    u.motor_no?.trim() && `MT:${u.motor_no.trim()}`,
+                                    u.battery_no?.trim() && `BT:${u.battery_no.trim()}`,
+                                    u.charger_no?.trim() && `CG:${u.charger_no.trim()}`,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' | ')}
+                                </div>
+                              ))}
+                          </div>
+                        )}
                     </td>
                     <td className="border-r border-slate-200 px-1 py-2 text-center font-mono">{it.hsn_sac_snapshot}</td>
                     <td className="border-r border-slate-200 px-1 py-2 text-center font-bold tabular-nums">{it.qty}</td>

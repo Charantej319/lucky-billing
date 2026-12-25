@@ -64,15 +64,20 @@ async function resizeAndCompressImage(file: File): Promise<{ blob: Blob; mime: s
   }
 }
 
+export { planImageCleanup, type ImageCleanupPlan } from './imageCleanup';
+
 /**
  * Validate, resize (~800px max), compress, and upload an image (JPG, PNG, or
  * WebP, max 2 MB) to the private `product-images` Supabase Storage bucket.
  * Returns the storage object path (e.g. `products/abc123.webp`).
+ *
+ * NOTE: Does NOT delete any previous image. Callers must delete replaced or
+ * removed images ONLY after the database save succeeds, and delete newly
+ * uploaded files on cancel or failed save (see `planImageCleanup`).
  */
 export async function uploadCatalogImage(
   folder: 'products' | 'models' | 'batteries',
   file: File,
-  oldPath?: string | null,
 ): Promise<string> {
   if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
     throw new Error('Only JPG, PNG, or WebP images are allowed.');
@@ -96,13 +101,17 @@ export async function uploadCatalogImage(
     throw new Error(error.message || 'Image upload failed.');
   }
 
-  // Best-effort cleanup of replaced object
-  if (oldPath && isStoragePath(oldPath) && oldPath !== objectPath) {
-    signedUrlCache.delete(oldPath);
-    void supabase.storage.from(PRODUCT_IMAGES_BUCKET).remove([oldPath]);
-  }
-
   return objectPath;
+}
+
+/** Best-effort deletion of multiple storage paths (used after save/cancel/error). */
+export async function deleteCatalogImages(paths: string[]): Promise<void> {
+  const unique = Array.from(new Set(paths.map((p) => p.trim()).filter(isStoragePath)));
+  if (unique.length === 0) return;
+  for (const p of unique) {
+    signedUrlCache.delete(p);
+  }
+  await supabase.storage.from(PRODUCT_IMAGES_BUCKET).remove(unique);
 }
 
 /** Delete an existing image object from the private `product-images` bucket. */

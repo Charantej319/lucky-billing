@@ -247,7 +247,7 @@ async function runSuite() {
           `SELECT public.create_invoice($1, '001', '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb)`,
           [
             levId,
-            JSON.stringify({ name: 'Zero Price', state_name: 'Telangana', state_code: '36' }),
+            JSON.stringify({ name: 'Zero Price', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' }),
             JSON.stringify([{ variant_id: zeroVariantId, qty: 1, unit_price_incl_paise: 999999, discount_paise: 0, units: [] }]),
           ],
         ),
@@ -261,7 +261,7 @@ async function runSuite() {
           `SELECT public.create_invoice($1, '002', '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb)`,
           [
             levId,
-            JSON.stringify({ name: 'Free Text', state_name: 'Telangana', state_code: '36' }),
+            JSON.stringify({ name: 'Free Text', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' }),
             JSON.stringify([{ model_name_snapshot: 'Custom Item', hsn_sac_snapshot: '8714', gst_rate_bps: 1800, qty: 1, unit_price_incl_paise: 50000, discount_paise: 0, units: [] }]),
           ],
         ),
@@ -361,7 +361,7 @@ async function runSuite() {
           `SELECT public.create_invoice($1, '42', '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb)`,
           [
             levId,
-            JSON.stringify({ name: 'Dup 42', state_name: 'Telangana', state_code: '36' }),
+            JSON.stringify({ name: 'Dup 42', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' }),
             JSON.stringify([{ model_name_snapshot: 'BBM Volt', hsn_sac_snapshot: '8711', gst_rate_bps: 500, qty: 1, unit_price_incl_paise: 6800000, discount_paise: 0, units: [] }]),
           ],
         ),
@@ -402,7 +402,7 @@ async function runSuite() {
           `SELECT public.create_invoice($1, '0099', '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, $4::jsonb)`,
           [
             levId,
-            JSON.stringify({ name: 'Overpay', state_name: 'Telangana', state_code: '36' }),
+            JSON.stringify({ name: 'Overpay', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' }),
             JSON.stringify([{ variant_id: voltVariantId, qty: 1, discount_paise: 0, units: [] }]),
             JSON.stringify([{ mode: 'cash', amount_paise: 7000000 }]),
           ],
@@ -606,7 +606,7 @@ async function runSuite() {
           `SELECT public.create_invoice($1, '42', '2026-12-24', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb)`,
           [
             levId,
-            JSON.stringify({ name: 'Reuse', phone: '9222222222', state_name: 'Telangana', state_code: '36' }),
+            JSON.stringify({ name: 'Reuse', phone: '9222222222', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' }),
             JSON.stringify([{ model_name_snapshot: 'BBM Volt', hsn_sac_snapshot: '8711', gst_rate_bps: 500, qty: 1, unit_price_incl_paise: 6800000, discount_paise: 0, units: [] }]),
           ],
         ),
@@ -846,12 +846,31 @@ async function runSuite() {
     await asRole(db, 'authenticated', ADMIN_ID, () =>
       db.query(`UPDATE public.products SET is_active = true WHERE id = $1`, [accessoryProductId]),
     );
+    // Switching retail -> dealer WITHOUT GSTIN must be rejected
+    await expectThrows(
+      () => asRole(db, 'authenticated', EMP_LEV_ID, () =>
+        db.query(
+          `SELECT public.update_invoice($1, '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, NULL, 0)`,
+          [
+            mixedInvId,
+            JSON.stringify({ name: 'Mixed Buyer', phone: '9333333333', state_name: 'Telangana', state_code: '36' }),
+            JSON.stringify([
+              { id: editedItems[0].id, qty: 1, discount_paise: 0 },
+              { id: editedItems[1].id, qty: 1, discount_paise: 0 },
+              { id: editedItems[2].id, qty: 1, discount_paise: 0 },
+            ]),
+          ],
+        ),
+      ),
+      /GSTIN is required for dealer bills/i,
+      'switching retail to dealer without GSTIN rejected',
+    );
     await asRole(db, 'authenticated', EMP_LEV_ID, () =>
       db.query(
         `SELECT public.update_invoice($1, '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, NULL, 0)`,
         [
           mixedInvId,
-          JSON.stringify({ name: 'Mixed Buyer', phone: '9333333333', state_name: 'Telangana', state_code: '36' }),
+          JSON.stringify({ name: 'Mixed Buyer', phone: '9333333333', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' }),
           JSON.stringify([
             { id: editedItems[0].id, qty: 1, discount_paise: 0 },
             { id: editedItems[1].id, qty: 1, discount_paise: 0 },
@@ -866,6 +885,81 @@ async function runSuite() {
     assert.equal(Number(dealerItems[0].unit_price_incl_paise), 6200000); // current variant dealer price
     assert.equal(Number(dealerItems[1].unit_price_incl_paise), 750000);  // current accessory dealer price
     assert.equal(Number(dealerItems[2].unit_price_incl_paise), 2100000); // current battery dealer price
+  });
+
+  await test('Dealer bill accepts optional partial serials, blocks duplicate chassis & preserves serials across edits', async () => {
+    const cust = { name: 'Dealer Serial Buyer', shop_name: 'EV Trade', phone: '9444444444', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' };
+    const createRes = await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(
+        `SELECT public.create_invoice($1, '950', '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb, 0) AS id`,
+        [
+          levId,
+          JSON.stringify(cust),
+          JSON.stringify([{
+            variant_id: variantId,
+            qty: 2,
+            discount_paise: 0,
+            units: [{ chassis_no: 'CH-DLR-950', motor_no: 'MT-DLR-950', battery_no: '', charger_no: '' }],
+          }]),
+        ],
+      ),
+    );
+    const dealerInvId = createRes.rows[0].id;
+    const savedLine = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(`SELECT id FROM public.invoice_items WHERE invoice_id = $1`, [dealerInvId]),
+    )).rows[0];
+    const units1 = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(`SELECT chassis_no, motor_no, battery_no, charger_no FROM public.invoice_vehicle_units WHERE invoice_id = $1`, [dealerInvId]),
+    )).rows;
+    assert.equal(units1.length, 1);
+    assert.equal(units1[0].chassis_no, 'CH-DLR-950');
+    assert.equal(units1[0].motor_no, 'MT-DLR-950');
+    assert.equal(units1[0].battery_no, '');
+    assert.equal(units1[0].charger_no, '');
+
+    // Duplicate active chassis on another dealer bill MUST still be blocked
+    await expectThrows(
+      () => asRole(db, 'authenticated', EMP_LM_ID, () =>
+        db.query(
+          `SELECT public.create_invoice($1, '951', '2026-12-23', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb, 0)`,
+          [
+            lmId,
+            JSON.stringify({ name: 'Other Dealer', phone: '9555555555', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z5' }),
+            JSON.stringify([{
+              variant_id: voltVariantId,
+              qty: 1,
+              discount_paise: 0,
+              units: [{ chassis_no: 'ch-dlr-950', motor_no: '', battery_no: '', charger_no: '' }],
+            }]),
+          ],
+        ),
+      ),
+      /already used on active bill/i,
+      'duplicate chassis blocked on dealer bill',
+    );
+
+    // Editing dealer bill keeps saved serial numbers
+    await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(
+        `SELECT public.update_invoice($1, '2026-12-23', 'dealer', $2::jsonb, 'Terms', 'Updated', $3::jsonb, NULL, 0)`,
+        [
+          dealerInvId,
+          JSON.stringify(cust),
+          JSON.stringify([{
+            id: savedLine.id,
+            qty: 2,
+            discount_paise: 10000,
+            units: [{ chassis_no: 'CH-DLR-950', motor_no: 'MT-DLR-950', battery_no: '', charger_no: '' }],
+          }]),
+        ],
+      ),
+    );
+    const units2 = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(`SELECT chassis_no, motor_no FROM public.invoice_vehicle_units WHERE invoice_id = $1`, [dealerInvId]),
+    )).rows;
+    assert.equal(units2.length, 1);
+    assert.equal(units2[0].chassis_no, 'CH-DLR-950');
+    assert.equal(units2[0].motor_no, 'MT-DLR-950');
   });
 
   await test('Storage bucket product-images is private with JPG/PNG/WebP, 2 MB limit & admin-only writes', async () => {
@@ -917,12 +1011,115 @@ async function runSuite() {
     );
   });
 
-  await test('All migrations #2–#5 run cleanly in chronological order', async () => {
+  await test('Customer GSTIN rules: mandatory on dealer, optional on retail, 15-char format, mismatch allowed', async () => {
+    const vLine = JSON.stringify([{ variant_id: voltVariantId, qty: 1, discount_paise: 0, units: [] }]);
+    // Dealer create without GSTIN -> rejected
+    await expectThrows(
+      () => asRole(db, 'authenticated', EMP_LEV_ID, () =>
+        db.query(
+          `SELECT public.create_invoice($1, '960', '2026-12-26', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb, 0)`,
+          [levId, JSON.stringify({ name: 'No GSTIN Dealer', state_name: 'Telangana', state_code: '36' }), vLine],
+        ),
+      ),
+      /GSTIN is required for dealer bills/i,
+      'dealer create without GSTIN rejected',
+    );
+    // Dealer create with invalid GSTIN -> rejected
+    await expectThrows(
+      () => asRole(db, 'authenticated', EMP_LEV_ID, () =>
+        db.query(
+          `SELECT public.create_invoice($1, '961', '2026-12-26', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb, 0)`,
+          [levId, JSON.stringify({ name: 'Bad GSTIN Dealer', state_name: 'Telangana', state_code: '36', gstin: 'BAD123' }), vLine],
+        ),
+      ),
+      /Invalid GSTIN format/i,
+      'dealer create with invalid GSTIN rejected',
+    );
+    // Retail create with invalid GSTIN -> rejected
+    await expectThrows(
+      () => asRole(db, 'authenticated', EMP_LEV_ID, () =>
+        db.query(
+          `SELECT public.create_invoice($1, '962', '2026-12-26', 'retail', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb, 0)`,
+          [
+            levId,
+            JSON.stringify({ name: 'Bad GSTIN Retail', state_name: 'Telangana', state_code: '36', gstin: '36ABCDE1234F1Z' }),
+            JSON.stringify([{
+              variant_id: voltVariantId, qty: 1, discount_paise: 0,
+              units: [{ chassis_no: 'CH-GST-BAD', motor_no: 'M1', battery_no: 'B1', charger_no: 'C1' }],
+            }]),
+          ],
+        ),
+      ),
+      /Invalid GSTIN format/i,
+      'retail create with invalid GSTIN rejected',
+    );
+    // Retail create WITH valid GSTIN (different state code 29 vs PoS 36) -> allowed & GST stays CGST+SGST per PoS 36
+    const retGstinId = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(
+        `SELECT public.create_invoice($1, '963', '2026-12-26', 'retail', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb, 0) AS id`,
+        [
+          levId,
+          JSON.stringify({
+            name: 'Firm Retail Buyer',
+            shop_name: 'Sri Sai Enterprises',
+            state_name: 'Telangana',
+            state_code: '36',
+            gstin: '29abcde1234f1z5',
+          }),
+          JSON.stringify([{
+            variant_id: voltVariantId, qty: 1, discount_paise: 0,
+            units: [{ chassis_no: 'CH-GST-OK', motor_no: 'M2', battery_no: 'B2', charger_no: 'C2' }],
+          }]),
+        ],
+      ),
+    )).rows[0].id;
+    const retInv = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(`SELECT customer_gstin, customer_shop_name, supply_type, cgst_total_paise, sgst_total_paise, igst_total_paise FROM public.invoices WHERE id = $1`, [retGstinId]),
+    )).rows[0];
+    assert.equal(retInv.customer_gstin, '29ABCDE1234F1Z5');
+    assert.equal(retInv.customer_shop_name, 'Sri Sai Enterprises');
+    assert.equal(retInv.supply_type, 'intra'); // PoS 36 matches seller state 36 -> CGST+SGST unchanged!
+    assert.ok(Number(retInv.cgst_total_paise) > 0 && Number(retInv.sgst_total_paise) > 0);
+    assert.equal(Number(retInv.igst_total_paise), 0);
+
+    // Editing a dealer bill removing GSTIN -> rejected
+    const dlrId = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(
+        `SELECT public.create_invoice($1, '964', '2026-12-26', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, '[]'::jsonb, 0) AS id`,
+        [levId, JSON.stringify({ name: 'Valid Dealer', state_name: 'Karnataka', state_code: '29', gstin: '29ABCDE1234F1Z5' }), vLine],
+      ),
+    )).rows[0].id;
+    const dlrInv = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(`SELECT supply_type, igst_total_paise, cgst_total_paise FROM public.invoices WHERE id = $1`, [dlrId]),
+    )).rows[0];
+    assert.equal(dlrInv.supply_type, 'inter'); // PoS 29 != seller 36 -> IGST unchanged!
+    assert.ok(Number(dlrInv.igst_total_paise) > 0 && Number(dlrInv.cgst_total_paise) === 0);
+    const dlrLineId = (await asRole(db, 'authenticated', EMP_LEV_ID, () =>
+      db.query(`SELECT id FROM public.invoice_items WHERE invoice_id = $1`, [dlrId]),
+    )).rows[0].id;
+    await expectThrows(
+      () => asRole(db, 'authenticated', EMP_LEV_ID, () =>
+        db.query(
+          `SELECT public.update_invoice($1, '2026-12-26', 'dealer', $2::jsonb, 'Terms', '', $3::jsonb, NULL, 0)`,
+          [
+            dlrId,
+            JSON.stringify({ name: 'Valid Dealer', state_name: 'Karnataka', state_code: '29', gstin: '' }),
+            JSON.stringify([{ id: dlrLineId, qty: 1, discount_paise: 0 }]),
+          ],
+        ),
+      ),
+      /GSTIN is required for dealer bills/i,
+      'editing dealer bill to clear GSTIN rejected',
+    );
+  });
+
+  await test('All migrations #2–#6 run cleanly in chronological order', async () => {
     await db.exec(guardsMigSql);
     for (const file of [
       '20261223_bill_discount_roundoff_and_items.sql',
       '20261223_server_side_paging_and_aggregates.sql',
       '20261223_products_catalog_and_pricing.sql',
+      '20261226_gstin_validation.sql',
     ]) {
       const sql = fs.readFileSync(path.join(rootDir, 'supabase', 'migrations', file), 'utf8');
       await db.exec(sql);
